@@ -1,0 +1,32 @@
+# Virtual environments
+.venv/
+.pixi/
+
+# Build artifacts & compiled extensions
+build/
+dist/
+*.egg-info/
+*.so
+*.dylib
+*.air
+*.metallib
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local directories
+performance/
+
+# Benchmarks / temporary docking outputs
+benchmark_out/
+*.sdf.tmp
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

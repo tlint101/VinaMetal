@@ -1,0 +1,82 @@
+[project]
+name = "vina-metal"
+version = "0.1.0"
+description = "Apple Silicon Metal-accelerated AutoDock Vina"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.13.11"
+dependencies = [
+    "numpy>=2.1",
+    "scipy>=1.14",
+    "click>=8.1",
+    "pyyaml>=6.0",
+    "rdkit>=2024.9",
+    "gemmi>=0.6.5",
+    "meeko>=0.6.1",
+    "pandas>=2.2",
+    "tqdm>=4.66",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-benchmark>=5.1",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "ipykernel>=7.0",
+    "jupyterlab>=4.3",
+    "matplotlib>=3.9",
+]
+
+[project.scripts]
+vina-metal = "vina_metal.cli:main"
+
+[build-system]
+requires = [
+    "scikit-build-core>=0.10",
+    "nanobind>=2.4",
+]
+build-backend = "scikit_build_core.build"
+
+[tool.uv]
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.scikit-build]
+cmake.version = ">=3.28"
+cmake.build-type = "Release"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["vina_metal"]
+install.components = ["vina_metal_core"]
+editable.mode = "redirect"
+editable.rebuild = false
+sdist.exclude = [
+    "*",
+]
+sdist.include = [
+    "/CMakeLists.txt",
+    "/LICENSE",
+    "/README.md",
+    "/pyproject.toml",
+    "/cpp/**",
+    "/shaders/**",
+    "/vina_metal/*.py",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "oracle: optional tests requiring conda-forge CPU AutoDock Vina reference package",
+    "slow: longer docking/redocking tests",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.13"
+ignore_missing_imports = true
