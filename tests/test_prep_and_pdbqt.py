@@ -29,7 +29,7 @@ DRUGS_CSV = DATASET_DIR / "small-molecule-drugs.csv"
 
 
 def test_python_version_minimum() -> None:
-    assert sys.version_info >= (3, 13, 11), f"Expected Python >= 3.13.11, got {sys.version}"
+    assert sys.version_info >= (3, 11), f"Expected Python >= 3.11, got {sys.version}"
 
 
 def test_grid_centroid_6t41() -> None:

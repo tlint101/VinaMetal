@@ -9,7 +9,7 @@ Key modifications for vina-metal:
 - Docked PDBQT poses convert directly in memory via Meeko to RDKit ROMol objects
   and stream into a single combined .sdf file.
 - Receptor preparation uses Meeko (``meeko.cli.mk_prepare_receptor``) directly
-  on Python 3.13+ with no ``AutoDockTools_py3`` or OpenBabel dependency.
+  on Python 3.11+ with no ``AutoDockTools_py3`` or OpenBabel dependency.
 """
 
 from __future__ import annotations
