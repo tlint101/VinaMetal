@@ -1,6 +1,6 @@
 [project]
 name = "vina-metal"
-version = "0.1.0"
+version = "0.0.1"
 description = "Apple Silicon Metal-accelerated AutoDock Vina"
 readme = "README.md"
 license = { text = "Apache-2.0" }
