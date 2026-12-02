@@ -1,5 +1,10 @@
 # Vina Metal
 
+[![PyPI Version](https://img.shields.io/pypi/v/vina-metal.svg?label=vina-metal&color=blue)](https://pypi.org/project/vina-metal/)
+[![Python Versions](https://img.shields.io/python/required-version-toml?tomlFilePath=https://raw.githubusercontent.com/tlint101/VinaMetal/main/pyproject.toml&logo=python&logoColor=white&color=blue)](https://pypi.org/project/vina-metal/)
+[![macOS Apple Silicon](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%2F%20Metal-blue.svg?logo=apple&logoColor=white)](https://github.com/tlint101/VinaMetal#installation-on-macos-apple-silicon)
+[![License](https://img.shields.io/github/license/tlint101/VinaMetal.svg?color=blue)](https://github.com/tlint101/VinaMetal/blob/main/LICENSE)
+
 Run AutoDock Vina on Apple Silicon GPU. This project accelerates AutoDock Vina molecular docking across batches using Metal.  
 
 
