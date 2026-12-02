@@ -1,6 +1,6 @@
 [project]
 name = "vina-metal"
-version = "0.1.0"
+version = "0.1.1"
 description = "Apple Silicon Metal-accelerated AutoDock Vina"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -46,6 +46,7 @@ cmake.version = ">=3.28"
 cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["vina_metal"]
+wheel.py-api = "cp312"
 install.components = ["vina_metal_core"]
 editable.mode = "redirect"
 editable.rebuild = false
