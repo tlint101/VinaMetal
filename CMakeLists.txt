@@ -1,4 +1,19 @@
 cmake_minimum_required(VERSION 3.28)
+
+if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_SYSROOT AND "$ENV{SDKROOT}" STREQUAL "")
+    # CMake 4.0+ defaults CMAKE_OSX_SYSROOT to empty; resolve the active macOS SDK
+    # before project() so AppleClang always receives -isysroot for C++/Metal headers.
+    execute_process(
+        COMMAND xcrun --sdk macosx --show-sdk-path
+        OUTPUT_VARIABLE _macos_sdk_path
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _macos_sdk_result
+    )
+    if(_macos_sdk_result EQUAL 0 AND _macos_sdk_path)
+        set(CMAKE_OSX_SYSROOT "${_macos_sdk_path}" CACHE PATH "macOS SDK path" FORCE)
+    endif()
+endif()
+
 project(vina_metal LANGUAGES CXX OBJCXX)
 
 if(NOT APPLE)
@@ -14,7 +29,12 @@ set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_EXTENSIONS OFF)
 
 # Force Apple's native Clang so macOS SDK Metal/Foundation frameworks & ARC work cleanly
-find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)
+find_package(
+    Python 3.11
+    COMPONENTS Interpreter Development.Module
+    OPTIONAL_COMPONENTS Development.SABIModule
+    REQUIRED
+)
 execute_process(
     COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
     OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -30,6 +50,7 @@ find_package(nanobind CONFIG REQUIRED)
 nanobind_add_module(
     _metal_core
     NB_STATIC
+    STABLE_ABI
     cpp/bindings.cpp
     cpp/metal_context.mm
 )
