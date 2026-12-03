@@ -1039,7 +1039,7 @@ class VinaMetal:
             try:
                 from tqdm import tqdm
 
-                pbar = tqdm(total=len(parsed), desc="GPU Docking", unit="lig")
+                pbar = tqdm(total=len(parsed), desc="Docking with Metal", unit="lig")
             except ImportError:
                 pbar = None
 
