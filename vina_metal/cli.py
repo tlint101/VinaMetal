@@ -133,7 +133,7 @@ def _load_config_callback(
 @click.option("--smi_col", default="SMILES", show_default=True, help="SMILES column name for --smiles_csv.")
 @click.option("--name_col", default="ChEMBL ID", show_default=True, help="Compound ID column name for --smiles_csv.")
 @click.option("--limit", type=int, default=None, help="Limit number of compounds read from --smiles_csv.")
-@click.option("--autobox_ligand", type=click.Path(exists=True, path_type=Path), help="Co-crystal .sdf or .pdbqt file to compute box center and bounding-box size (+ --autobox_add on each side).")
+@click.option("--autobox_ligand", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Co-crystal .sdf or .pdbqt file to compute box center and bounding-box size (+ --autobox_add on each side).")
 @click.option("--autobox_add", type=float, default=4.0, show_default=True, help="Padding (A) added on each side of --autobox_ligand bounding box (overwrites default 20 A box).")
 @click.option("--center_x", type=float, default=None, help="X coordinate of search box center.")
 @click.option("--center_y", type=float, default=None, help="Y coordinate of search box center.")

@@ -5,8 +5,8 @@ Clean-room Apache-2.0 implementation of published empirical scoring equations:
 - Vinardo scoring function (Quiroga & Villarreal, PLOS ONE 11(5):e0155183, 2016;
   retains AutoDock Vina 1.2.7 parameterization for backward compatibility).
 - AutoDock 4 empirical free-energy parameters (Huey et al., J. Comput. Chem. 28:1145-1152, 2007).
-- SMINA built-in empirical presets ``ad4_scoring``, ``dkoes_scoring``, ``dkoes_fast``,
-  and ``dkoes_scoring_old`` (Koes, Baumgartner & Camacho, J. Chem. Inf. Model. 53:1893-1904, 2013).
+- SMINA built-in empirical presets ``ad4_scoring``, ``dkoes_scoring``, and
+  ``dkoes_fast`` (Koes, Baumgartner & Camacho, J. Chem. Inf. Model. 53:1893-1904, 2013).
 """
 
 from __future__ import annotations
@@ -73,11 +73,9 @@ DKOES_FAST_WEIGHTS: dict[str, float] = {
     "constant": -2.467357,
 }
 
-DKOES_SCORING_OLD_WEIGHTS: dict[str, float] = {
-    "vdw": 0.010607,
-    "hydrogen": 0.197201,
-    "tors_sqr": 0.285035,
-    "constant": -2.585651,
+_DKOES_WEIGHTS_BY_NAME: dict[str, dict[str, float]] = {
+    "dkoes_scoring": DKOES_SCORING_WEIGHTS,
+    "dkoes_fast": DKOES_FAST_WEIGHTS,
 }
 
 SUPPORTED_SCORING_FUNCTIONS: tuple[str, ...] = (
@@ -87,7 +85,6 @@ SUPPORTED_SCORING_FUNCTIONS: tuple[str, ...] = (
     "ad4_scoring",
     "dkoes_scoring",
     "dkoes_fast",
-    "dkoes_scoring_old",
 )
 
 
@@ -99,7 +96,7 @@ def resolve_sf_name(sf_name: str) -> str:
 
     :param sf_name: str
         Scoring function name (case-insensitive): ``"default"``, ``"vina"``, ``"vinardo"``,
-        ``"ad4_scoring"``, ``"dkoes_scoring"``, ``"dkoes_fast"``, or ``"dkoes_scoring_old"``.
+        ``"ad4_scoring"``, ``"dkoes_scoring"``, or ``"dkoes_fast"``.
     :return: str
         Canonical lowercase scoring function preset name.
     """
@@ -116,32 +113,15 @@ class ChargeSpec:
     """Charge-dependent pairwise scoring specification for SMINA presets.
 
     Encapsulates the continuous partial-charge parts of ``ad4_solvation(s/q > 0)``
-    and ``electrostatic(i, ^, c)`` (scale = 1.0, cap applied to ``1/r^i`` before ``q1*q2``).
+    and ``electrostatic(i=1, ^, c)`` (scale = 1.0, cap applied to ``1/r`` before ``q1*q2``).
     """
 
     has_solv_q: bool = False
     solv_weight_q: float = 0.0  # w_solv * (s/q)
     solv_inv_4sigma2: float = 0.0  # 1.0 / (4.0 * sigma^2)  [ad4: 3.5, dkoes: 3.6]
-    solv_cutoff_sq: float = 64.0
     has_elec: bool = False
-    elec_order: int = 0  # 0=off, 1=q1*q2*min(cap,1/r), 2=q1*q2*min(cap,1/r^2)
     elec_weight: float = 0.0  # w_elec (scale=1.0, NO 332.0; ad4_scoring: 0.1465)
-    elec_cap: float = 100.0  # radial cap ^ applied to 1/r^i before q1*q2
-    elec_cutoff_sq: float = 64.0
-    intra_has_charge: int = 0  # bit 0: solv_q in intra, bit 1: elec in intra
-
-    @property
-    def elec_weight_scale(self) -> float:
-        """
-        Return the electrostatic weight scale (alias for ``elec_weight``).
-
-        SMINA uses unit Coulomb scaling (1.0) without a 332.0 kcal/mol conversion factor
-        (Koes et al., JCIM 2013).
-
-        :return: float
-            Electrostatic term weight ``w_elec``.
-        """
-        return self.elec_weight
+    elec_cap: float = 100.0  # radial cap ^ applied to 1/r before q1*q2
 
     @property
     def flags(self) -> int:
@@ -164,21 +144,6 @@ class ChargeSpec:
             Count of additional grid channels (0, 1, or 2 for ``d_grid`` and/or ``e_grid``).
         """
         return (1 if self.has_solv_q else 0) + (1 if self.has_elec else 0)
-
-    @property
-    def max_cutoff(self) -> float:
-        """
-        Return the maximum radial interaction cutoff among enabled charge-dependent terms.
-
-        :return: float
-            Maximum cutoff radius in Angstroms (0.0 if no charge terms are enabled).
-        """
-        c2 = 0.0
-        if self.has_solv_q:
-            c2 = max(c2, self.solv_cutoff_sq)
-        if self.has_elec:
-            c2 = max(c2, self.elec_cutoff_sq)
-        return math.sqrt(c2)
 
 
 @dataclass(frozen=True)
@@ -266,18 +231,6 @@ class PrecalcTable:
         return self.charge_spec is not None and (
             self.charge_spec.has_solv_q or self.charge_spec.has_elec
         )
-
-    @property
-    def max_cutoff(self) -> float:
-        """
-        Return the maximum radial interaction cutoff across lookup table and charge terms.
-
-        :return: float
-            Maximum interaction cutoff radius in Angstroms.
-        """
-        if self.charge_spec is None:
-            return self.cutoff
-        return max(self.cutoff, self.charge_spec.max_cutoff)
 
     def gpu_smooth_flat(self) -> np.ndarray:
         """
@@ -385,22 +338,6 @@ def eval_slope_step(d: np.ndarray, good: float, bad: float) -> np.ndarray:
     return np.clip((bad - d) / (bad - good), 0.0, 1.0)
 
 
-def _slope_step(x_bad: float, x_good: float, x: np.ndarray) -> np.ndarray:
-    """
-    Evaluate ``eval_slope_step`` using legacy Vina ``(x_bad, x_good, x)`` argument order.
-
-    :param x_bad: float
-        Threshold at which the ramp reaches 0.0.
-    :param x_good: float
-        Threshold at which the ramp reaches 1.0.
-    :param x: np.ndarray
-        Input distances or coordinates.
-    :return: np.ndarray
-        Ramp values clipped to ``[0.0, 1.0]``.
-    """
-    return eval_slope_step(x, good=x_good, bad=x_bad)
-
-
 def _find_vdw_coefficients(d0: float, depth: float, n: int, m: int) -> tuple[float, float]:
     """
     Compute generalized ``n``-``m`` Lennard-Jones coefficients with minimum ``-depth`` at ``d0``.
@@ -429,7 +366,6 @@ def eval_vdw(
     r: np.ndarray,
     i: int = 6,
     j: int = 12,
-    smoothing: float = 0.0,
     cap: float = 100.0,
     cutoff: float = 8.0,
     taxonomy: AtomTaxonomy = SMINA_TAXONOMY,
@@ -437,8 +373,8 @@ def eval_vdw(
     """
     Evaluate the SMINA generalized capped ``i``-``j`` Lennard-Jones potential.
 
-    Uses ``xs_radius`` (``d0 = r_xs[t1] + r_xs[t2]``), fixed well depth ``1.0``,
-    and full-``smoothing`` flat-bottom shift (Koes et al., JCIM 2013).
+    Uses ``xs_radius`` (``d0 = r_xs[t1] + r_xs[t2]``) and fixed well depth ``1.0``
+    (Koes et al., JCIM 2013).
 
     :param t1: int
         Atom type index of the first atom in ``taxonomy``.
@@ -450,8 +386,6 @@ def eval_vdw(
         Attractive inverse-power exponent (default: 6; 4 for ``dkoes_*`` presets).
     :param j: int
         Repulsive inverse-power exponent (default: 12; 8 for ``dkoes_*`` presets).
-    :param smoothing: float
-        Flat-bottom smoothing width in Angstroms (default: 0.0).
     :param cap: float
         Upper repulsive energy cap in raw term units (default: 100.0).
     :param cutoff: float
@@ -461,26 +395,18 @@ def eval_vdw(
     :return: np.ndarray
         Unweighted ``float64`` van der Waals energy values matching the shape of ``r``.
     """
+    # shortcut: built-in presets all use smoothing=0; add flat-bottom shift if --custom_scoring adds s>0
     r_arr = np.asarray(r, dtype=np.float64)
     d0 = float(taxonomy.vdw_radii[t1] + taxonomy.vdw_radii[t2])
     c_i, c_j = _find_vdw_coefficients(d0, 1.0, i, j)
 
-    if smoothing > 0.0:
-        r_eff = np.where(
-            r_arr > d0 + smoothing,
-            r_arr - smoothing,
-            np.where(r_arr < d0 - smoothing, r_arr + smoothing, d0),
-        )
-    else:
-        r_eff = r_arr
-
     eps = 1e-12
-    r_safe = np.where(r_eff > 1e-6, r_eff, 1.0)
+    r_safe = np.where(r_arr > 1e-6, r_arr, 1.0)
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         r_i = r_safe**i
         r_j = r_safe**j
         raw = c_i / r_i + c_j / r_j
-    valid = (r_eff > 1e-6) & (r_i > eps) & (r_j > eps) & np.isfinite(raw)
+    valid = (r_arr > 1e-6) & (r_i > eps) & (r_j > eps) & np.isfinite(raw)
     val = np.where(valid, np.minimum(cap, raw), cap)
     return np.where(r_arr >= cutoff, 0.0, val)
 
@@ -586,6 +512,7 @@ def eval_solv_q_pair_cpu(
     v2: float,
     r2: float,
     charge_spec: ChargeSpec,
+    cutoff_sq: float = 64.0,
 ) -> float:
     """
     Evaluate the weighted charge-dependent AutoDock 4 desolvation energy for one atom pair.
@@ -604,12 +531,13 @@ def eval_solv_q_pair_cpu(
     :param r2: float
         Squared interatomic distance in Angstroms^2.
     :param charge_spec: ChargeSpec
-        Charge scoring parameters specifying ``solv_weight_q``, ``solv_inv_4sigma2``,
-        and ``solv_cutoff_sq``.
+        Charge scoring parameters specifying ``solv_weight_q`` and ``solv_inv_4sigma2``.
+    :param cutoff_sq: float
+        Squared radial cutoff distance in Angstroms^2 (default: 64.0).
     :return: float
         Weighted charge-dependent desolvation energy in kcal/mol (0.0 if disabled or outside cutoff).
     """
-    if not charge_spec.has_solv_q or r2 >= charge_spec.solv_cutoff_sq:
+    if not charge_spec.has_solv_q or r2 >= cutoff_sq:
         return 0.0
     coeff = charge_spec.solv_weight_q * (abs(q1) * v2 + abs(q2) * v1)
     return coeff * math.exp(-r2 * charge_spec.solv_inv_4sigma2)
@@ -620,11 +548,12 @@ def eval_elec_pair_cpu(
     q2: float,
     r2: float,
     charge_spec: ChargeSpec,
+    cutoff_sq: float = 64.0,
 ) -> float:
     """
-    Evaluate the weighted SMINA capped inverse-power electrostatic energy for one atom pair.
+    Evaluate the weighted SMINA capped ``1 / r`` electrostatic energy for one atom pair.
 
-    Computes ``w_elec * q1 * q2 * min(cap, 1 / r^i)`` with unit Coulomb scale 1.0 and
+    Computes ``w_elec * q1 * q2 * min(cap, 1 / r)`` with unit Coulomb scale 1.0 and
     radial capping applied before multiplying by ``q1 * q2`` (Koes et al., JCIM 2013).
 
     :param q1: float
@@ -634,20 +563,17 @@ def eval_elec_pair_cpu(
     :param r2: float
         Squared interatomic distance in Angstroms^2.
     :param charge_spec: ChargeSpec
-        Charge scoring parameters specifying ``elec_order``, ``elec_weight``,
-        ``elec_cap``, and ``elec_cutoff_sq``.
+        Charge scoring parameters specifying ``elec_weight`` and ``elec_cap``.
+    :param cutoff_sq: float
+        Squared radial cutoff distance in Angstroms^2 (default: 64.0).
     :return: float
         Weighted electrostatic energy in kcal/mol (0.0 if disabled or outside cutoff).
     """
-    if not charge_spec.has_elec or charge_spec.elec_order == 0 or r2 >= charge_spec.elec_cutoff_sq:
+    # shortcut: built-in presets use 1/r electrostatics & shared cutoff_sq; generalize if --custom_scoring adds i>=2
+    if not charge_spec.has_elec or r2 >= cutoff_sq:
         return 0.0
-    if charge_spec.elec_order == 1:
-        r_pow = math.sqrt(r2)
-    elif charge_spec.elec_order == 2:
-        r_pow = r2
-    else:
-        r_pow = r2 ** (0.5 * charge_spec.elec_order)
-    radial = charge_spec.elec_cap if r_pow < 1e-12 else min(charge_spec.elec_cap, 1.0 / r_pow)
+    r = math.sqrt(r2)
+    radial = charge_spec.elec_cap if r < 1e-12 else min(charge_spec.elec_cap, 1.0 / r)
     return charge_spec.elec_weight * q1 * q2 * radial
 
 
@@ -708,7 +634,7 @@ def eval_pair_energy_exact(
     tax = SMINA_TAXONOMY
     if sf == "ad4_scoring":
         e = AD4_SCORING_WEIGHTS["vdw"] * eval_vdw(
-            t1, t2, r_arr, i=6, j=12, smoothing=0.0, cap=100.0, cutoff=cutoff, taxonomy=tax
+            t1, t2, r_arr, i=6, j=12, cap=100.0, cutoff=cutoff, taxonomy=tax
         )
         e = e + AD4_SCORING_WEIGHTS["hbond_lj"] * eval_non_dir_h_bond_lj(
             t1, t2, r_arr, offset=-0.7, cap=100.0, cutoff=cutoff, taxonomy=tax
@@ -723,39 +649,16 @@ def eval_pair_energy_exact(
         )
         return np.where(r_arr >= cutoff, 0.0, e)
 
-    if sf == "dkoes_scoring":
+    if sf in _DKOES_WEIGHTS_BY_NAME:
+        w = _DKOES_WEIGHTS_BY_NAME[sf]
         d = r_arr - float(tax.vdw_radii[t1] + tax.vdw_radii[t2])
-        e = DKOES_SCORING_WEIGHTS["vdw"] * eval_vdw(
-            t1, t2, r_arr, i=4, j=8, smoothing=0.0, cap=100.0, cutoff=cutoff, taxonomy=tax
-        )
+        e = w["vdw"] * eval_vdw(t1, t2, r_arr, i=4, j=8, cap=100.0, cutoff=cutoff, taxonomy=tax)
         if tax.h_bond_possible(t1, t2):
-            e = e + DKOES_SCORING_WEIGHTS["hydrogen"] * eval_slope_step(d, good=-0.7, bad=0.0)
-        e = e + DKOES_SCORING_WEIGHTS["solvation"] * eval_ad4_solvation_base(
-            t1,
-            t2,
-            r_arr,
-            sigma=DKOES_SCORING_WEIGHTS["solvation_sigma"],
-            cutoff=cutoff,
-            taxonomy=tax,
-        )
-        return np.where(r_arr >= cutoff, 0.0, e)
-
-    if sf == "dkoes_fast":
-        d = r_arr - float(tax.vdw_radii[t1] + tax.vdw_radii[t2])
-        e = DKOES_FAST_WEIGHTS["vdw"] * eval_vdw(
-            t1, t2, r_arr, i=4, j=8, smoothing=0.0, cap=100.0, cutoff=cutoff, taxonomy=tax
-        )
-        if tax.h_bond_possible(t1, t2):
-            e = e + DKOES_FAST_WEIGHTS["hydrogen"] * eval_slope_step(d, good=-0.7, bad=0.0)
-        return np.where(r_arr >= cutoff, 0.0, e)
-
-    if sf == "dkoes_scoring_old":
-        d = r_arr - float(tax.vdw_radii[t1] + tax.vdw_radii[t2])
-        e = DKOES_SCORING_OLD_WEIGHTS["vdw"] * eval_vdw(
-            t1, t2, r_arr, i=4, j=8, smoothing=0.0, cap=100.0, cutoff=cutoff, taxonomy=tax
-        )
-        if tax.h_bond_possible(t1, t2):
-            e = e + DKOES_SCORING_OLD_WEIGHTS["hydrogen"] * eval_slope_step(d, good=-0.7, bad=0.0)
+            e = e + w["hydrogen"] * eval_slope_step(d, good=-0.7, bad=0.0)
+        if "solvation" in w:
+            e = e + w["solvation"] * eval_ad4_solvation_base(
+                t1, t2, r_arr, sigma=w["solvation_sigma"], cutoff=cutoff, taxonomy=tax
+            )
         return np.where(r_arr >= cutoff, 0.0, e)
 
     raise ValueError(f"Unsupported scoring function: {sf_name!r}")
@@ -763,19 +666,15 @@ def eval_pair_energy_exact(
 
 def _preset_metadata(
     sf: str,
-    cutoff: float,
 ) -> tuple[str, int, float, ChargeSpec | None, np.ndarray | None, ConfIndependentSpec]:
     """
     Resolve taxonomy, charge specification, atomic volumes, and entropy terms for a preset.
 
     :param sf: str
         Canonical lowercase scoring function preset name.
-    :param cutoff: float
-        Radial interaction cutoff in Angstroms.
     :return: tuple[str, int, float, ChargeSpec | None, np.ndarray | None, ConfIndependentSpec]
         Tuple ``(taxonomy, num_types, rot_weight, charge_spec, atom_volumes, conf_indep)``.
     """
-    cutoff_sq = cutoff * cutoff
     if sf == "vina":
         rot_w = VINA_WEIGHTS["rot"]
         return (
@@ -798,79 +697,43 @@ def _preset_metadata(
         )
     if sf == "ad4_scoring":
         sigma = AD4_SCORING_WEIGHTS["solvation_sigma"]
-        charge_spec = ChargeSpec(
-            has_solv_q=True,
-            solv_weight_q=AD4_SCORING_WEIGHTS["solvation"] * AD4_SCORING_WEIGHTS["solvation_q"],
-            solv_inv_4sigma2=1.0 / (4.0 * sigma * sigma),
-            solv_cutoff_sq=cutoff_sq,
-            has_elec=True,
-            elec_order=1,
-            elec_weight=AD4_SCORING_WEIGHTS["electrostatic"],
-            elec_cap=100.0,
-            elec_cutoff_sq=cutoff_sq,
-            intra_has_charge=3,  # bit 0: solv_q, bit 1: elec
-        )
         return (
             "smina",
             SMINA_TAXONOMY.num_types,
             0.0,
-            charge_spec,
+            ChargeSpec(
+                has_solv_q=True,
+                solv_weight_q=AD4_SCORING_WEIGHTS["solvation"] * AD4_SCORING_WEIGHTS["solvation_q"],
+                solv_inv_4sigma2=1.0 / (4.0 * sigma * sigma),
+                has_elec=True,
+                elec_weight=AD4_SCORING_WEIGHTS["electrostatic"],
+                elec_cap=100.0,
+            ),
             SMINA_AD_VOLUME.copy(),
             ConfIndependentSpec((ConfIndepTerm("num_tors_add", AD4_SCORING_WEIGHTS["tors_add"]),)),
         )
-    if sf == "dkoes_scoring":
-        sigma = DKOES_SCORING_WEIGHTS["solvation_sigma"]
-        charge_spec = ChargeSpec(
-            has_solv_q=True,
-            solv_weight_q=DKOES_SCORING_WEIGHTS["solvation"]
-            * DKOES_SCORING_WEIGHTS["solvation_q"],
-            solv_inv_4sigma2=1.0 / (4.0 * sigma * sigma),
-            solv_cutoff_sq=cutoff_sq,
-            has_elec=False,
-            elec_order=0,
-            elec_weight=0.0,
-            elec_cap=100.0,
-            elec_cutoff_sq=cutoff_sq,
-            intra_has_charge=1,  # bit 0: solv_q
-        )
+    if sf in _DKOES_WEIGHTS_BY_NAME:
+        w = _DKOES_WEIGHTS_BY_NAME[sf]
+        charge_spec: ChargeSpec | None = None
+        atom_volumes: np.ndarray | None = None
+        if "solvation" in w:
+            sigma = w["solvation_sigma"]
+            charge_spec = ChargeSpec(
+                has_solv_q=True,
+                solv_weight_q=w["solvation"] * w["solvation_q"],
+                solv_inv_4sigma2=1.0 / (4.0 * sigma * sigma),
+            )
+            atom_volumes = SMINA_AD_VOLUME.copy()
         return (
             "smina",
             SMINA_TAXONOMY.num_types,
             0.0,
             charge_spec,
-            SMINA_AD_VOLUME.copy(),
+            atom_volumes,
             ConfIndependentSpec(
                 (
-                    ConfIndepTerm("num_tors_sqr", DKOES_SCORING_WEIGHTS["tors_sqr"]),
-                    ConfIndepTerm("constant_term", DKOES_SCORING_WEIGHTS["constant"]),
-                )
-            ),
-        )
-    if sf == "dkoes_fast":
-        return (
-            "smina",
-            SMINA_TAXONOMY.num_types,
-            0.0,
-            None,
-            None,
-            ConfIndependentSpec(
-                (
-                    ConfIndepTerm("num_tors_sqr", DKOES_FAST_WEIGHTS["tors_sqr"]),
-                    ConfIndepTerm("constant_term", DKOES_FAST_WEIGHTS["constant"]),
-                )
-            ),
-        )
-    if sf == "dkoes_scoring_old":
-        return (
-            "smina",
-            SMINA_TAXONOMY.num_types,
-            0.0,
-            None,
-            None,
-            ConfIndependentSpec(
-                (
-                    ConfIndepTerm("num_tors_sqr", DKOES_SCORING_OLD_WEIGHTS["tors_sqr"]),
-                    ConfIndepTerm("constant_term", DKOES_SCORING_OLD_WEIGHTS["constant"]),
+                    ConfIndepTerm("num_tors_sqr", w["tors_sqr"]),
+                    ConfIndepTerm("constant_term", w["constant"]),
                 )
             ),
         )
@@ -902,9 +765,7 @@ def build_precalc_table(
         Precalculated lookup table bundle ready for CPU reference scoring or Metal GPU upload.
     """
     sf = resolve_sf_name(sf_name)
-    taxonomy, num_types, rot_weight, charge_spec, atom_volumes, conf_indep = _preset_metadata(
-        sf, cutoff=cutoff
-    )
+    taxonomy, num_types, rot_weight, charge_spec, atom_volumes, conf_indep = _preset_metadata(sf)
 
     cutoff_sq = cutoff * cutoff
     num_bins = int(factor * cutoff_sq) + 3
@@ -1029,9 +890,10 @@ def compute_single_point_cpu(
     num_movable_torsions: float,
     receptor_charges: np.ndarray | None = None,
     ligand_charges: np.ndarray | None = None,
+    exact: bool = False,
 ) -> tuple[float, float, float]:
     """
-    Compute exact single-point pairwise intermolecular, intramolecular, and affinity energies on CPU.
+    Compute single-point pairwise intermolecular, intramolecular, and affinity energies on CPU.
 
     Supports both legacy ``xs19`` (``vina``/``vinardo``) and SMINA charge-dependent presets
     (``ad4_scoring``, ``dkoes_scoring``) in ``float64`` precision.
@@ -1055,6 +917,10 @@ def compute_single_point_cpu(
         Optional receptor partial charges of shape ``(N_rec,)`` for charge-dependent presets.
     :param ligand_charges: np.ndarray or None
         Optional ligand partial charges of shape ``(N_lig,)`` for charge-dependent presets.
+    :param exact: bool
+        If True, evaluate analytic ``eval_pair_energy_exact()`` instead of ``table`` lookup
+        interpolation (matching upstream ``smina --score_only`` ``precalculate_exact``;
+        default: False).
     :return: tuple[float, float, float]
         Tuple ``(affinity, inter_raw, intra_raw)`` in kcal/mol.
     """
@@ -1063,13 +929,22 @@ def compute_single_point_cpu(
     heavy_lig = np.where(ligand_xs >= 0)[0]
     rec_tree = cKDTree(receptor_coords)
     lig_tree = cKDTree(ligand_coords[heavy_lig])
-    search_cutoff = table.max_cutoff
-    pairs = lig_tree.query_ball_tree(rec_tree, r=search_cutoff)
+    pairs = lig_tree.query_ball_tree(rec_tree, r=table.cutoff)
 
     cs = table.charge_spec
     vols = table.atom_volumes
     has_solv_q = cs is not None and cs.has_solv_q and vols is not None
     has_elec = cs is not None and cs.has_elec
+
+    def _pair_energy(ti: int, tj: int, pidx: int, r2: float) -> float:
+        if exact:
+            return float(
+                eval_pair_energy_exact(
+                    ti, tj, np.array([math.sqrt(r2)], dtype=np.float64), sf_name=table.sf_name, cutoff=table.cutoff
+                )[0]
+            )
+        e, _ = eval_precalc_deriv_cpu(table, pidx, r2)
+        return e
 
     e_inter = 0.0
     for local_i, rec_list in enumerate(pairs):
@@ -1084,36 +959,35 @@ def compute_single_point_cpu(
             tr = int(receptor_xs[rj])
             if r2 < table.cutoff_sq:
                 pidx = triangular_pair_index(ti, tr, table.num_types)
-                e, _ = eval_precalc_deriv_cpu(table, pidx, r2)
-                e_inter += e
-            if cs is not None:
-                q_r = float(receptor_charges[rj]) if receptor_charges is not None else 0.0
-                if has_solv_q and vols is not None:
-                    e_inter += eval_solv_q_pair_cpu(q_l, v_l, q_r, float(vols[tr]), r2, cs)
-                if has_elec:
-                    e_inter += eval_elec_pair_cpu(q_l, q_r, r2, cs)
-
-    intra_solv_q = has_solv_q and cs is not None and ((cs.intra_has_charge & 1) != 0)
-    intra_elec = has_elec and cs is not None and ((cs.intra_has_charge & 2) != 0)
+                e_inter += _pair_energy(ti, tr, pidx, r2)
+                if cs is not None:
+                    q_r = float(receptor_charges[rj]) if receptor_charges is not None else 0.0
+                    if has_solv_q and vols is not None:
+                        e_inter += eval_solv_q_pair_cpu(
+                            q_l, v_l, q_r, float(vols[tr]), r2, cs, cutoff_sq=table.cutoff_sq
+                        )
+                    if has_elec:
+                        e_inter += eval_elec_pair_cpu(q_l, q_r, r2, cs, cutoff_sq=table.cutoff_sq)
 
     e_intra = 0.0
     for ai_raw, aj_raw, pidx in intra_pairs:
         ai_i = int(ai_raw)
         aj_i = int(aj_raw)
+        ti = int(ligand_xs[ai_i])
+        tj = int(ligand_xs[aj_i])
         diff = ligand_coords[ai_i] - ligand_coords[aj_i]
         r2 = float(np.dot(diff, diff))
         if r2 < table.cutoff_sq:
-            e, _ = eval_precalc_deriv_cpu(table, int(pidx), r2)
-            e_intra += e
-        if cs is not None and (intra_solv_q or intra_elec):
-            q_i = float(ligand_charges[ai_i]) if ligand_charges is not None else 0.0
-            q_j = float(ligand_charges[aj_i]) if ligand_charges is not None else 0.0
-            if intra_solv_q and vols is not None:
-                ti = int(ligand_xs[ai_i])
-                tj = int(ligand_xs[aj_i])
-                e_intra += eval_solv_q_pair_cpu(q_i, float(vols[ti]), q_j, float(vols[tj]), r2, cs)
-            if intra_elec:
-                e_intra += eval_elec_pair_cpu(q_i, q_j, r2, cs)
+            e_intra += _pair_energy(ti, tj, int(pidx), r2)
+            if cs is not None and (has_solv_q or has_elec):
+                q_i = float(ligand_charges[ai_i]) if ligand_charges is not None else 0.0
+                q_j = float(ligand_charges[aj_i]) if ligand_charges is not None else 0.0
+                if has_solv_q and vols is not None:
+                    e_intra += eval_solv_q_pair_cpu(
+                        q_i, float(vols[ti]), q_j, float(vols[tj]), r2, cs, cutoff_sq=table.cutoff_sq
+                    )
+                if has_elec:
+                    e_intra += eval_elec_pair_cpu(q_i, q_j, r2, cs, cutoff_sq=table.cutoff_sq)
 
     affinity = table.eval_affinity(e_inter, num_movable_torsions)
     return affinity, e_inter, e_intra

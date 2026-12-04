@@ -338,20 +338,6 @@ def xs_is_donor(xs: int) -> bool:
     return xs in (XS_TYPE_N_D, XS_TYPE_N_DA, XS_TYPE_O_D, XS_TYPE_O_DA, XS_TYPE_Met_D)
 
 
-def xs_h_bond_possible(t1: int, t2: int) -> bool:
-    """
-    Check whether two Vina X-Score (``XS``) atom types form an H-bond donor-acceptor pair.
-
-    :param t1: int
-        First X-Score atom type index.
-    :param t2: int
-        Second X-Score atom type index.
-    :return: bool
-        True if one type is an XS donor and the other is an XS acceptor.
-    """
-    return (xs_is_donor(t1) and xs_is_acceptor(t2)) or (xs_is_donor(t2) and xs_is_acceptor(t1))
-
-
 def triangular_pair_index(t1: int, t2: int, num_types: int = XS_TYPE_SIZE) -> int:
     """
     Compute the symmetric upper-triangular lookup index for an atom-type pair.
@@ -547,129 +533,7 @@ SMINA_TYPE_Boron = 25
 SMINA_TYPE_SIZE = 26
 SMINA_TYPE_IGNORE = XS_TYPE_IGNORE  # -1 (H/HD/W/G0..G3/At omitted from SMINA GPU scoring)
 
-SMINA_TYPE_NAMES: tuple[str, ...] = (
-    "AliphaticCarbonXSHydrophobe",
-    "AliphaticCarbonXSNonHydrophobe",
-    "AromaticCarbonXSHydrophobe",
-    "AromaticCarbonXSNonHydrophobe",
-    "Nitrogen",
-    "NitrogenXSDonor",
-    "NitrogenXSDonorAcceptor",
-    "NitrogenXSAcceptor",
-    "Oxygen",
-    "OxygenXSDonor",
-    "OxygenXSDonorAcceptor",
-    "OxygenXSAcceptor",
-    "Sulfur",
-    "SulfurAcceptor",
-    "Phosphorus",
-    "Fluorine",
-    "Chlorine",
-    "Bromine",
-    "Iodine",
-    "Magnesium",
-    "Manganese",
-    "Zinc",
-    "Calcium",
-    "Iron",
-    "GenericMetal",
-    "Boron",
-)
-
-SMINA_AD_NAMES: tuple[str, ...] = (
-    "C",
-    "C",
-    "A",
-    "A",
-    "N",
-    "N",
-    "NA",
-    "NA",
-    "O",
-    "O",
-    "OA",
-    "OA",
-    "S",
-    "SA",
-    "P",
-    "F",
-    "Cl",
-    "Br",
-    "I",
-    "Mg",
-    "Mn",
-    "Zn",
-    "Ca",
-    "Fe",
-    "M",
-    "B",
-)
-
-# Verified 26x10 per-type physical parameter arrays (Koes et al. 2013; Huey et al. 2007)
-SMINA_AD_RADIUS = np.array(
-    [
-        2.000000,  # AliphaticCarbonXSHydrophobe
-        2.000000,  # AliphaticCarbonXSNonHydrophobe
-        2.000000,  # AromaticCarbonXSHydrophobe
-        2.000000,  # AromaticCarbonXSNonHydrophobe
-        1.750000,  # Nitrogen
-        1.750000,  # NitrogenXSDonor
-        1.750000,  # NitrogenXSDonorAcceptor
-        1.750000,  # NitrogenXSAcceptor
-        1.600000,  # Oxygen
-        1.600000,  # OxygenXSDonor
-        1.600000,  # OxygenXSDonorAcceptor
-        1.600000,  # OxygenXSAcceptor
-        2.000000,  # Sulfur
-        2.000000,  # SulfurAcceptor
-        2.100000,  # Phosphorus
-        1.545000,  # Fluorine
-        2.045000,  # Chlorine
-        2.165000,  # Bromine
-        2.360000,  # Iodine
-        0.650000,  # Magnesium
-        0.650000,  # Manganese
-        0.740000,  # Zinc
-        0.990000,  # Calcium
-        0.650000,  # Iron
-        1.200000,  # GenericMetal
-        2.040000,  # Boron
-    ],
-    dtype=np.float64,
-)
-
-SMINA_AD_DEPTH = np.array(
-    [
-        0.150000,  # AliphaticCarbonXSHydrophobe
-        0.150000,  # AliphaticCarbonXSNonHydrophobe
-        0.150000,  # AromaticCarbonXSHydrophobe
-        0.150000,  # AromaticCarbonXSNonHydrophobe
-        0.160000,  # Nitrogen
-        0.160000,  # NitrogenXSDonor
-        0.160000,  # NitrogenXSDonorAcceptor
-        0.160000,  # NitrogenXSAcceptor
-        0.200000,  # Oxygen
-        0.200000,  # OxygenXSDonor
-        0.200000,  # OxygenXSDonorAcceptor
-        0.200000,  # OxygenXSAcceptor
-        0.200000,  # Sulfur
-        0.200000,  # SulfurAcceptor
-        0.200000,  # Phosphorus
-        0.080000,  # Fluorine
-        0.276000,  # Chlorine
-        0.389000,  # Bromine
-        0.550000,  # Iodine
-        0.875000,  # Magnesium
-        0.875000,  # Manganese
-        0.550000,  # Zinc
-        0.550000,  # Calcium
-        0.010000,  # Iron
-        0.000000,  # GenericMetal
-        0.180000,  # Boron
-    ],
-    dtype=np.float64,
-)
-
+# Verified 26-type physical parameter arrays (Koes et al. 2013; Huey et al. 2007)
 SMINA_AD_SOLVATION = np.array(
     [
         -0.001430,  # AliphaticCarbonXSHydrophobe
@@ -730,38 +594,6 @@ SMINA_AD_VOLUME = np.array(
         1.840000,  # Iron
         22.449300,  # GenericMetal
         12.052000,  # Boron
-    ],
-    dtype=np.float64,
-)
-
-SMINA_COVALENT_RADIUS = np.array(
-    [
-        0.770000,  # AliphaticCarbonXSHydrophobe
-        0.770000,  # AliphaticCarbonXSNonHydrophobe
-        0.770000,  # AromaticCarbonXSHydrophobe
-        0.770000,  # AromaticCarbonXSNonHydrophobe
-        0.750000,  # Nitrogen
-        0.750000,  # NitrogenXSDonor
-        0.750000,  # NitrogenXSDonorAcceptor
-        0.750000,  # NitrogenXSAcceptor
-        0.730000,  # Oxygen
-        0.730000,  # OxygenXSDonor
-        0.730000,  # OxygenXSDonorAcceptor
-        0.730000,  # OxygenXSAcceptor
-        1.020000,  # Sulfur
-        1.020000,  # SulfurAcceptor
-        1.060000,  # Phosphorus
-        0.710000,  # Fluorine
-        0.990000,  # Chlorine
-        1.140000,  # Bromine
-        1.330000,  # Iodine
-        1.300000,  # Magnesium
-        1.390000,  # Manganese
-        1.310000,  # Zinc
-        1.740000,  # Calcium
-        1.250000,  # Iron
-        1.750000,  # GenericMetal
-        0.900000,  # Boron
     ],
     dtype=np.float64,
 )
@@ -927,75 +759,18 @@ SMINA_AD_HETEROATOM = np.array(
 )
 
 
-def smina_is_hydrophobic(smina_type: int) -> bool:
-    """
-    Check whether a unified SMINA heavy-atom type is hydrophobic.
-
-    :param smina_type: int
-        SMINA heavy-atom type index (``0..SMINA_TYPE_SIZE-1``).
-    :return: bool
-        True if ``smina_type`` is in bounds and hydrophobic under SMINA's default taxonomy.
-    """
-    return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_HYDROPHOBE[smina_type])
-
-
-def smina_is_donor(smina_type: int) -> bool:
-    """
-    Check whether a unified SMINA heavy-atom type is an H-bond donor.
-
-    :param smina_type: int
-        SMINA heavy-atom type index (``0..SMINA_TYPE_SIZE-1``).
-    :return: bool
-        True if ``smina_type`` is in bounds and a heavy-atom H-bond donor.
-    """
-    return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_DONOR[smina_type])
-
-
-def smina_is_acceptor(smina_type: int) -> bool:
-    """
-    Check whether a unified SMINA heavy-atom type is an H-bond acceptor.
-
-    :param smina_type: int
-        SMINA heavy-atom type index (``0..SMINA_TYPE_SIZE-1``).
-    :return: bool
-        True if ``smina_type`` is in bounds and a heavy-atom H-bond acceptor.
-    """
-    return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_ACCEPTOR[smina_type])
-
-
-def smina_h_bond_possible(t1: int, t2: int) -> bool:
-    """
-    Check whether two SMINA heavy-atom types form an H-bond donor-acceptor pair.
-
-    :param t1: int
-        First SMINA heavy-atom type index.
-    :param t2: int
-        Second SMINA heavy-atom type index.
-    :return: bool
-        True if one type is a SMINA donor and the other is a SMINA acceptor.
-    """
-    return (smina_is_donor(t1) and smina_is_acceptor(t2)) or (
-        smina_is_donor(t2) and smina_is_acceptor(t1)
-    )
-
-
 @dataclass(frozen=True)
 class AtomTaxonomy:
     """Atom-type physical property table for a scoring taxonomy (``"xs19"`` or ``"smina"``)."""
 
     name: str
     num_types: int
-    type_names: tuple[str, ...]
     vdw_radii: np.ndarray
     is_hydrophobic: np.ndarray
     is_donor: np.ndarray
     is_acceptor: np.ndarray
-    ad_radius: np.ndarray | None = None
-    ad_depth: np.ndarray | None = None
     ad_solvation: np.ndarray | None = None
     ad_volume: np.ndarray | None = None
-    covalent_radius: np.ndarray | None = None
-    ad_heteroatom: np.ndarray | None = None
 
     def h_bond_possible(self, t1: int, t2: int) -> bool:
         """
@@ -1017,7 +792,6 @@ class AtomTaxonomy:
 XS19_TAXONOMY = AtomTaxonomy(
     name="xs19",
     num_types=XS_TYPE_SIZE,
-    type_names=XS_TYPE_NAMES,
     vdw_radii=XS_VDW_RADII,
     is_hydrophobic=np.array([xs_is_hydrophobic(t) for t in range(XS_TYPE_SIZE)], dtype=bool),
     is_donor=np.array([xs_is_donor(t) for t in range(XS_TYPE_SIZE)], dtype=bool),
@@ -1027,7 +801,6 @@ XS19_TAXONOMY = AtomTaxonomy(
 XS19_VINARDO_TAXONOMY = AtomTaxonomy(
     name="xs19_vinardo",
     num_types=XS_TYPE_SIZE,
-    type_names=XS_TYPE_NAMES,
     vdw_radii=XS_VINARDO_VDW_RADII,
     is_hydrophobic=XS19_TAXONOMY.is_hydrophobic,
     is_donor=XS19_TAXONOMY.is_donor,
@@ -1037,40 +810,13 @@ XS19_VINARDO_TAXONOMY = AtomTaxonomy(
 SMINA_TAXONOMY = AtomTaxonomy(
     name="smina",
     num_types=SMINA_TYPE_SIZE,
-    type_names=SMINA_TYPE_NAMES,
     vdw_radii=SMINA_XS_RADIUS,
     is_hydrophobic=SMINA_XS_HYDROPHOBE,
     is_donor=SMINA_XS_DONOR,
     is_acceptor=SMINA_XS_ACCEPTOR,
-    ad_radius=SMINA_AD_RADIUS,
-    ad_depth=SMINA_AD_DEPTH,
     ad_solvation=SMINA_AD_SOLVATION,
     ad_volume=SMINA_AD_VOLUME,
-    covalent_radius=SMINA_COVALENT_RADIUS,
-    ad_heteroatom=SMINA_AD_HETEROATOM,
 )
-
-ATOM_TAXONOMIES: dict[str, AtomTaxonomy] = {
-    "xs19": XS19_TAXONOMY,
-    "smina": SMINA_TAXONOMY,
-}
-
-
-def get_atom_taxonomy(name: str) -> AtomTaxonomy:
-    """
-    Look up an ``AtomTaxonomy`` table by canonical name.
-
-    :param name: str
-        Taxonomy identifier (``"xs19"`` or ``"smina"``, case-insensitive).
-    :return: AtomTaxonomy
-        Physical atom-property table for the requested taxonomy.
-    """
-    key = name.strip().lower()
-    if key not in ATOM_TAXONOMIES:
-        raise ValueError(
-            f"Unsupported atom taxonomy {name!r}; expected one of {sorted(ATOM_TAXONOMIES)}."
-        )
-    return ATOM_TAXONOMIES[key]
 
 
 def assign_smina_types(

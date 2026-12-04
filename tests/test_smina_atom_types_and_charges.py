@@ -23,22 +23,16 @@ from vina_metal.atom_types import (
     AD_TYPE_S,
     AD_TYPE_SA,
     AD_TYPE_W,
-    SMINA_AD_DEPTH,
     SMINA_AD_HETEROATOM,
-    SMINA_AD_NAMES,
-    SMINA_AD_RADIUS,
     SMINA_AD_SOLVATION,
     SMINA_AD_VOLUME,
-    SMINA_COVALENT_RADIUS,
     SMINA_TAXONOMY,
     SMINA_TYPE_IGNORE,
-    SMINA_TYPE_NAMES,
     SMINA_TYPE_SIZE,
     SMINA_XS_ACCEPTOR,
     SMINA_XS_DONOR,
     SMINA_XS_HYDROPHOBE,
     SMINA_XS_RADIUS,
-    XS19_TAXONOMY,
     XS_TYPE_IGNORE,
     XS_TYPE_SIZE,
     AD_TYPE_At,
@@ -80,11 +74,6 @@ from vina_metal.atom_types import (
     XS_TYPE_Si,
     assign_smina_types,
     assign_xs_types,
-    get_atom_taxonomy,
-    smina_h_bond_possible,
-    smina_is_acceptor,
-    smina_is_donor,
-    smina_is_hydrophobic,
     triangular_pair_index,
 )
 from vina_metal.pdbqt import (
@@ -132,17 +121,8 @@ def _fmt_pdbqt_atom(
 def test_smina_constants_and_taxonomy_integrity() -> None:
     assert XS_TYPE_SIZE == 19
     assert SMINA_TYPE_SIZE == 26
-    assert len(SMINA_TYPE_NAMES) == SMINA_TYPE_SIZE
-    assert len(SMINA_AD_NAMES) == SMINA_TYPE_SIZE
 
-    for arr in (
-        SMINA_AD_RADIUS,
-        SMINA_AD_DEPTH,
-        SMINA_AD_SOLVATION,
-        SMINA_AD_VOLUME,
-        SMINA_COVALENT_RADIUS,
-        SMINA_XS_RADIUS,
-    ):
+    for arr in (SMINA_AD_SOLVATION, SMINA_AD_VOLUME, SMINA_XS_RADIUS):
         assert arr.shape == (SMINA_TYPE_SIZE,)
         assert arr.dtype == np.float64
         assert np.all(np.isfinite(arr))
@@ -160,29 +140,22 @@ def test_smina_constants_and_taxonomy_integrity() -> None:
     assert SMINA_XS_RADIUS[SMINA_TYPE_AliphaticCarbonXSHydrophobe] == pytest.approx(1.90)
     assert SMINA_XS_RADIUS[SMINA_TYPE_NitrogenXSDonor] == pytest.approx(1.80)
     assert SMINA_XS_RADIUS[SMINA_TYPE_OxygenXSAcceptor] == pytest.approx(1.70)
-    assert SMINA_AD_RADIUS[SMINA_TYPE_Boron] == pytest.approx(2.04)
     assert SMINA_AD_VOLUME[SMINA_TYPE_Boron] == pytest.approx(12.052)
     assert SMINA_XS_RADIUS[SMINA_TYPE_Boron] == pytest.approx(1.92)
     assert bool(SMINA_XS_HYDROPHOBE[SMINA_TYPE_Boron]) is True
     assert bool(SMINA_AD_HETEROATOM[SMINA_TYPE_Boron]) is False
 
-    # Predicate helpers and taxonomy registry
-    assert smina_is_hydrophobic(SMINA_TYPE_AromaticCarbonXSHydrophobe)
-    assert not smina_is_hydrophobic(SMINA_TYPE_AromaticCarbonXSNonHydrophobe)
-    assert smina_is_donor(SMINA_TYPE_Zinc)
-    assert smina_is_acceptor(SMINA_TYPE_OxygenXSAcceptor)
-    assert smina_h_bond_possible(SMINA_TYPE_NitrogenXSDonor, SMINA_TYPE_OxygenXSAcceptor)
-    assert smina_h_bond_possible(SMINA_TYPE_Zinc, SMINA_TYPE_NitrogenXSAcceptor)
-    assert not smina_h_bond_possible(SMINA_TYPE_Nitrogen, SMINA_TYPE_Oxygen)
-    assert not smina_is_donor(SMINA_TYPE_IGNORE)
-
-    assert get_atom_taxonomy("xs19") is XS19_TAXONOMY
-    assert get_atom_taxonomy("SMINA") is SMINA_TAXONOMY
+    # Taxonomy predicates on SMINA_TAXONOMY directly
+    assert bool(SMINA_TAXONOMY.is_hydrophobic[SMINA_TYPE_AromaticCarbonXSHydrophobe]) is True
+    assert bool(SMINA_TAXONOMY.is_hydrophobic[SMINA_TYPE_AromaticCarbonXSNonHydrophobe]) is False
+    assert bool(SMINA_TAXONOMY.is_donor[SMINA_TYPE_Zinc]) is True
+    assert bool(SMINA_TAXONOMY.is_acceptor[SMINA_TYPE_OxygenXSAcceptor]) is True
+    assert SMINA_TAXONOMY.h_bond_possible(SMINA_TYPE_NitrogenXSDonor, SMINA_TYPE_OxygenXSAcceptor)
+    assert SMINA_TAXONOMY.h_bond_possible(SMINA_TYPE_Zinc, SMINA_TYPE_NitrogenXSAcceptor)
     assert SMINA_TAXONOMY.h_bond_possible(
         SMINA_TYPE_OxygenXSDonorAcceptor, SMINA_TYPE_NitrogenXSAcceptor
     )
-    with pytest.raises(ValueError, match="Unsupported atom taxonomy"):
-        get_atom_taxonomy("unknown_tax")
+    assert not SMINA_TAXONOMY.h_bond_possible(SMINA_TYPE_Nitrogen, SMINA_TYPE_Oxygen)
 
 
 def test_parse_pdbqt_charge_columns_69_to_76_and_fallbacks() -> None:
@@ -292,39 +265,45 @@ def test_assign_smina_types_all_rules_and_edge_cases() -> None:
     smina = assign_smina_types(ad_types, non_ad_metals, adj, ad_labels=ad_labels)
     xs = assign_xs_types(ad_types, non_ad_metals, adj)
 
-    assert smina[0] == SMINA_TYPE_AliphaticCarbonXSHydrophobe
-    assert smina[1] == SMINA_TYPE_AliphaticCarbonXSNonHydrophobe
-    assert smina[2] == SMINA_TYPE_AromaticCarbonXSHydrophobe
-    assert smina[3] == SMINA_TYPE_AromaticCarbonXSNonHydrophobe
-    assert smina[4] == SMINA_TYPE_Nitrogen
-    assert smina[5] == SMINA_TYPE_NitrogenXSDonor
-    assert smina[6] == SMINA_TYPE_Oxygen
-    assert smina[7] == SMINA_TYPE_OxygenXSDonor
-    assert smina[8] == SMINA_TYPE_NitrogenXSAcceptor
-    assert smina[9] == SMINA_TYPE_NitrogenXSDonorAcceptor
-    assert smina[10] == SMINA_TYPE_OxygenXSAcceptor
-    assert smina[11] == SMINA_TYPE_OxygenXSDonorAcceptor
-    assert smina[12] == SMINA_TYPE_Sulfur
-    assert smina[13] == SMINA_TYPE_SulfurAcceptor
-    assert smina[14] == SMINA_TYPE_Phosphorus
-    assert smina[15] == SMINA_TYPE_Fluorine
-    assert smina[16] == SMINA_TYPE_Chlorine
-    assert smina[17] == SMINA_TYPE_Bromine
-    assert smina[18] == SMINA_TYPE_Iodine
-    assert smina[19] == SMINA_TYPE_Magnesium
-    assert smina[20] == SMINA_TYPE_IGNORE
-    assert all(smina[k] == SMINA_TYPE_IGNORE for k in (21, 22, 23, 24))
-    assert smina[25] == SMINA_TYPE_Manganese
-    assert smina[26] == SMINA_TYPE_Zinc
-    assert smina[27] == SMINA_TYPE_Calcium
-    assert smina[28] == SMINA_TYPE_Iron
-    assert smina[29] == SMINA_TYPE_GenericMetal
-    assert smina[30] == SMINA_TYPE_GenericMetal
-    assert smina[31] == SMINA_TYPE_IGNORE
-    assert smina[32] == SMINA_TYPE_Boron
-    assert smina[33] == SMINA_TYPE_AliphaticCarbonXSHydrophobe
-    assert smina[34] == SMINA_TYPE_IGNORE
-    assert smina[35] == SMINA_TYPE_IGNORE
+    expected_smina = [
+        SMINA_TYPE_AliphaticCarbonXSHydrophobe,
+        SMINA_TYPE_AliphaticCarbonXSNonHydrophobe,
+        SMINA_TYPE_AromaticCarbonXSHydrophobe,
+        SMINA_TYPE_AromaticCarbonXSNonHydrophobe,
+        SMINA_TYPE_Nitrogen,
+        SMINA_TYPE_NitrogenXSDonor,
+        SMINA_TYPE_Oxygen,
+        SMINA_TYPE_OxygenXSDonor,
+        SMINA_TYPE_NitrogenXSAcceptor,
+        SMINA_TYPE_NitrogenXSDonorAcceptor,
+        SMINA_TYPE_OxygenXSAcceptor,
+        SMINA_TYPE_OxygenXSDonorAcceptor,
+        SMINA_TYPE_Sulfur,
+        SMINA_TYPE_SulfurAcceptor,
+        SMINA_TYPE_Phosphorus,
+        SMINA_TYPE_Fluorine,
+        SMINA_TYPE_Chlorine,
+        SMINA_TYPE_Bromine,
+        SMINA_TYPE_Iodine,
+        SMINA_TYPE_Magnesium,
+        SMINA_TYPE_IGNORE,
+        SMINA_TYPE_IGNORE,
+        SMINA_TYPE_IGNORE,
+        SMINA_TYPE_IGNORE,
+        SMINA_TYPE_IGNORE,
+        SMINA_TYPE_Manganese,
+        SMINA_TYPE_Zinc,
+        SMINA_TYPE_Calcium,
+        SMINA_TYPE_Iron,
+        SMINA_TYPE_GenericMetal,
+        SMINA_TYPE_GenericMetal,
+        SMINA_TYPE_IGNORE,
+        SMINA_TYPE_Boron,
+        SMINA_TYPE_AliphaticCarbonXSHydrophobe,
+        SMINA_TYPE_IGNORE,
+        SMINA_TYPE_IGNORE,
+    ]
+    assert smina.tolist() == expected_smina
 
     # Cross-check XS19 stays untouched and differs intentionally on Si/At
     assert xs[30] == XS_TYPE_Si
@@ -361,7 +340,11 @@ def test_receptor_model_charges_and_taxonomy_slicing() -> None:
     assert len(xs_coords) == 9
     assert np.array_equal(xs_coords, rec.coords)
     assert np.array_equal(xs_types, rec.xs_types)
-    assert np.array_equal(xs_charges, rec.charges)
+    assert np.allclose(
+        xs_charges,
+        [0.100, 0.050, -0.450, 2.000, 1.000, 0.250, -0.111, 0.333, -0.222],
+        atol=1e-6,
+    )
     assert XS_TYPE_At in xs_types.tolist()
 
     # SMINA has 8 heavy atoms (excludes H, HD, W, G0, AND At)
@@ -427,9 +410,8 @@ def test_ligand_model_charges_smina_types_and_intra_pairs() -> None:
     assert lig.name == "synth_smina_lig"
     assert lig.num_atoms == 10
     assert lig.num_torsions == 2
-    assert lig.num_heavy_torsions == 1  # BRANCH 3-4 moves >=2 heavy atoms each side; BRANCH 1-8 is terminal -OH
     assert lig.num_movable_torsions == pytest.approx(1.5)
-    assert lig.num_heavy_atoms == 9  # all except HD9
+    assert int(lig.heavy_mask.sum()) == 9  # all except HD9
 
     # Check charges reordered by node match exact parsed floats
     assert lig.charges.shape == (10,)
@@ -491,10 +473,11 @@ def test_real_6t41_receptor_and_ligand_smina_typing_and_charges(tmp_path: Path) 
 
     lig_prep = prep_sdf_ligand(LIGAND_SDF)
     lig = parse_ligand_pdbqt(lig_prep.pdbqt, is_string=True, name=lig_prep.name)
-    assert lig.num_heavy_atoms == 19
+    assert int(lig.heavy_mask.sum()) == 19
     assert np.any(lig.charges != 0.0)
-    assert SMINA_TYPE_Chlorine in lig.active_smina_types
-    assert SMINA_TYPE_AromaticCarbonXSHydrophobe in lig.active_smina_types
+    lig_smina_set = set(lig.smina_types.tolist())
+    assert SMINA_TYPE_Chlorine in lig_smina_set
+    assert SMINA_TYPE_AromaticCarbonXSHydrophobe in lig_smina_set
     sm_intra = lig.intra_pairs_for("smina")
     assert sm_intra.shape[1] == 3
     for ai, aj, _ in sm_intra:

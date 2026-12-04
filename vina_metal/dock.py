@@ -69,6 +69,28 @@ class BatchDockResult:
         return self.poses[0].affinity if self.poses else None
 
 
+def _coerce_box_size(
+    grid_size: float | Sequence[float] | None,
+    default_box: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """
+    Normalize a scalar or 3-element ``grid_size`` into ``(sx, sy, sz)``.
+
+    :param grid_size: float, Sequence[float], or None
+        User-provided cubic side length, ``(sx, sy, sz)`` sequence, or None.
+    :param default_box: tuple[float, float, float]
+        Fallback ``(sx, sy, sz)`` box dimensions used when ``grid_size`` is None.
+    :return: tuple[float, float, float]
+        Resolved ``(sx, sy, sz)`` search box dimensions in Angstroms.
+    """
+    if grid_size is None:
+        return default_box
+    if isinstance(grid_size, (int, float)):
+        s = float(grid_size)
+        return (s, s, s)
+    return (float(grid_size[0]), float(grid_size[1]), float(grid_size[2]))
+
+
 def _compute_grid_geometry(
     center: tuple[float, float, float],
     box_size: tuple[float, float, float],
@@ -324,9 +346,9 @@ class VinaMetal:
 
         :param sf_name: str
             Scoring function preset: ``"vina"`` (default), ``"default"`` (exact alias for
-            ``"vina"``), ``"vinardo"``, ``"ad4_scoring"``, ``"dkoes_scoring"``,
-            ``"dkoes_fast"``, or ``"dkoes_scoring_old"`` (clean-room SMINA presets,
-            Koes et al., JCIM 2013; Huey et al., JCC 2007).
+            ``"vina"``), ``"vinardo"``, ``"ad4_scoring"``, ``"dkoes_scoring"``, or
+            ``"dkoes_fast"`` (clean-room SMINA presets, Koes et al., JCIM 2013;
+            Huey et al., JCC 2007).
         :param seed: int
             Deterministic random seed for Monte Carlo docking trajectories (default: 42).
         :param optimizer: str
@@ -364,7 +386,6 @@ class VinaMetal:
         self._last_map_box_size: tuple[float, float, float] | None = None
         self._last_map_slope: float = 1e6
         self._maps_dirty: bool = False
-        self._active_xs_types: np.ndarray | None = None
         self._xs_to_grid_idx: dict[int, int] = {}
         self._last_grid_time_s: float = 0.0
 
@@ -392,8 +413,7 @@ class VinaMetal:
 
         :param sf_name: str
             Scoring function preset: ``"vina"``, ``"default"``, ``"vinardo"``,
-            ``"ad4_scoring"``, ``"dkoes_scoring"``, ``"dkoes_fast"``, or
-            ``"dkoes_scoring_old"``.
+            ``"ad4_scoring"``, ``"dkoes_scoring"``, or ``"dkoes_fast"``.
         :return: None
         """
         sf = resolve_sf_name(sf_name)
@@ -401,12 +421,11 @@ class VinaMetal:
             return
         self.sf_name = sf
         self._table = build_precalc_table(sf_name=sf)
-        self._active_xs_types = None
         self._xs_to_grid_idx = {}
         self._maps_dirty = True
 
     def _ensure_maps_fresh(self) -> None:
-        """Rebuild resident GPU affinity maps if invalidated by a scoring-function switch."""
+        """Rebuild resident GPU affinity maps if invalidated by a receptor or scoring change."""
         if not self._maps_dirty:
             return
         if (
@@ -422,7 +441,7 @@ class VinaMetal:
             )
             return
         raise RuntimeError(
-            f"Scoring function changed to {self.sf_name!r}; call compute_vina_maps() before scoring or docking."
+            "Affinity maps are stale; call compute_vina_maps() before scoring or docking."
         )
 
     def prep_receptor(
@@ -663,6 +682,8 @@ class VinaMetal:
         :return: None
         """
         self._receptor = parse_receptor_pdbqt(rigid_pdbqt_filename, is_string=False)
+        if self._ctx.has_affinity_grids():
+            self._maps_dirty = True
 
     def set_receptor_from_string(self, pdbqt_string: str) -> None:
         """
@@ -673,6 +694,8 @@ class VinaMetal:
         :return: None
         """
         self._receptor = parse_receptor_pdbqt(pdbqt_string, is_string=True)
+        if self._ctx.has_affinity_grids():
+            self._maps_dirty = True
 
     def set_ligand_from_file(self, pdbqt_filename: str | Path, name: str | None = None) -> None:
         """
@@ -799,7 +822,6 @@ class VinaMetal:
             list(range(self._table.num_types)) if atom_types is None else sorted(set(atom_types))
         )
         active_arr = np.array(active_list, dtype=np.int32)
-        self._active_xs_types = active_arr
         self._xs_to_grid_idx = {int(xs): i for i, xs in enumerate(active_list)}
 
         (
@@ -816,7 +838,7 @@ class VinaMetal:
             rec_types,
             origin,
             max_coord,
-            cutoff=self._table.max_cutoff,
+            cutoff=self._table.cutoff,
             charges=rec_charges,
         )
 
@@ -1252,15 +1274,10 @@ class VinaMetal:
                 )
 
             if autobox_ligand is not None:
-                pad = 4.0 if autobox_add is None else autobox_add
-                c_tuple, auto_box = self.get_autobox(autobox_ligand, autobox_add=pad)
-                if grid_size is None:
-                    box = [auto_box[0], auto_box[1], auto_box[2]]
-                elif isinstance(grid_size, (int, float)):
-                    box = [float(grid_size), float(grid_size), float(grid_size)]
-                else:
-                    box = [float(grid_size[0]), float(grid_size[1]), float(grid_size[2])]
-                self.compute_vina_maps(center=c_tuple, box_size=box)
+                c_tuple, auto_box = self.get_autobox(
+                    autobox_ligand, autobox_add=4.0 if autobox_add is None else autobox_add
+                )
+                self.compute_vina_maps(center=c_tuple, box_size=_coerce_box_size(grid_size, auto_box))
             else:
                 center_src = centroid if centroid is not None else self.centroid_coords
                 if center_src is not None:
@@ -1268,16 +1285,23 @@ class VinaMetal:
                         c_tuple = (float(center_src.x), float(center_src.y), float(center_src.z))
                     else:
                         c_tuple = (float(center_src[0]), float(center_src[1]), float(center_src[2]))
-                    if grid_size is not None:
-                        if isinstance(grid_size, (int, float)):
-                            box = [float(grid_size), float(grid_size), float(grid_size)]
-                        else:
-                            box = [float(grid_size[0]), float(grid_size[1]), float(grid_size[2])]
-                    elif centroid is None and self.autobox_size is not None:
-                        box = [self.autobox_size[0], self.autobox_size[1], self.autobox_size[2]]
-                    else:
-                        box = [20.0, 20.0, 20.0]
-                    self.compute_vina_maps(center=c_tuple, box_size=box)
+                    default_box = (
+                        self.autobox_size
+                        if (centroid is None and self.autobox_size is not None)
+                        else (20.0, 20.0, 20.0)
+                    )
+                    self.compute_vina_maps(
+                        center=c_tuple, box_size=_coerce_box_size(grid_size, default_box)
+                    )
+                elif grid_size is not None:
+                    if self._last_map_center is None:
+                        raise RuntimeError("Grid center must be set before resizing with grid_size=...")
+                    self.compute_vina_maps(
+                        center=self._last_map_center,
+                        box_size=_coerce_box_size(grid_size, (20.0, 20.0, 20.0)),
+                        spacing=self._grid_spacing,
+                        slope=self._last_map_slope,
+                    )
                 elif self._maps_dirty:
                     self._ensure_maps_fresh()
                 elif not self._ctx.has_affinity_grids():
@@ -1316,15 +1340,19 @@ class VinaMetal:
             raise RuntimeError("Ligand must be set before calling dock().")
 
         if autobox_ligand is not None:
-            pad = 4.0 if autobox_add is None else autobox_add
-            c_tuple, auto_box = self.get_autobox(autobox_ligand, autobox_add=pad)
-            if grid_size is None:
-                single_box: tuple[float, float, float] = auto_box
-            elif isinstance(grid_size, (int, float)):
-                single_box = (float(grid_size), float(grid_size), float(grid_size))
-            else:
-                single_box = (float(grid_size[0]), float(grid_size[1]), float(grid_size[2]))
-            self.compute_vina_maps(center=c_tuple, box_size=single_box)
+            c_tuple, auto_box = self.get_autobox(
+                autobox_ligand, autobox_add=4.0 if autobox_add is None else autobox_add
+            )
+            self.compute_vina_maps(center=c_tuple, box_size=_coerce_box_size(grid_size, auto_box))
+        elif grid_size is not None:
+            if self._last_map_center is None:
+                raise RuntimeError("Grid center must be set before resizing with grid_size=...")
+            self.compute_vina_maps(
+                center=self._last_map_center,
+                box_size=_coerce_box_size(grid_size, (20.0, 20.0, 20.0)),
+                spacing=self._grid_spacing,
+                slope=self._last_map_slope,
+            )
         else:
             self._ensure_maps_fresh()
 

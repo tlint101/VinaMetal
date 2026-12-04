@@ -429,10 +429,15 @@ def get_grid_centroid(sdf_file: str | Path) -> tuple[float, float, float]:
     sdf_path = Path(sdf_file)
     if not sdf_path.is_file():
         raise FileNotFoundError(f"SDF file not found: {sdf_path}")
-    suppl = Chem.SDMolSupplier(str(sdf_path), sanitize=False, removeHs=False)
-    mol = next((m for m in suppl if m is not None), None)
-    if mol is None:
-        raise ValueError(f"No valid molecule found in {sdf_path}")
+    if sdf_path.stat().st_size == 0:
+        raise ValueError(f"No valid 3D molecule found in {sdf_path}")
+    try:
+        suppl = Chem.SDMolSupplier(str(sdf_path), sanitize=False, removeHs=False)
+        mol = next((m for m in suppl if m is not None), None)
+    except OSError as exc:
+        raise ValueError(f"No valid 3D molecule found in {sdf_path}") from exc
+    if mol is None or mol.GetNumConformers() == 0:
+        raise ValueError(f"No valid 3D molecule found in {sdf_path}")
     c = rdMolTransforms.ComputeCentroid(mol.GetConformer())
     return (float(c.x), float(c.y), float(c.z))
 

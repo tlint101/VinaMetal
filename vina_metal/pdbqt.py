@@ -47,9 +47,6 @@ class ReceptorModel:
     xs_types: np.ndarray  # (N_xs_heavy,) int32
     all_coords: np.ndarray  # (N_all, 3) float64
     all_xs_types: np.ndarray  # (N_all,) int32
-    charges: np.ndarray = field(
-        default_factory=lambda: np.zeros(0, dtype=np.float32)
-    )  # (N_xs_heavy,) float32
     all_charges: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=np.float64)
     )  # (N_all,) float64
@@ -88,8 +85,6 @@ class ReceptorModel:
         types_i32 = np.ascontiguousarray(types_all[mask], dtype=np.int32)
         if len(self.all_charges) == len(self.all_coords):
             charges_f32 = np.ascontiguousarray(self.all_charges[mask], dtype=np.float32)
-        elif tax == "xs19" and len(self.charges) == len(types_i32):
-            charges_f32 = np.ascontiguousarray(self.charges, dtype=np.float32)
         else:
             charges_f32 = np.zeros(len(types_i32), dtype=np.float32)
         return coords_f32, types_i32, charges_f32
@@ -136,8 +131,6 @@ class LigandModel:
     intra_atom_pairs: np.ndarray = field(
         default_factory=lambda: np.zeros((0, 2), dtype=np.int32)
     )  # (N_intra_union, 2) int32: [atom_i, atom_j]
-    num_heavy_torsions: int = 0
-    num_heavy_atoms: int = 0
 
     @property
     def num_atoms(self) -> int:
@@ -168,16 +161,6 @@ class LigandModel:
             Non-negative XS atom type indices.
         """
         return sorted({int(t) for t in self.xs_types if t >= 0})
-
-    @property
-    def active_smina_types(self) -> list[int]:
-        """
-        Sorted unique unified SMINA heavy-atom types present in the ligand.
-
-        :return: list[int]
-            Non-negative SMINA atom type indices.
-        """
-        return sorted({int(t) for t in self.smina_types if t >= 0})
 
     def intra_pairs_for(self, taxonomy: str = "xs19") -> np.ndarray:
         """
@@ -321,7 +304,6 @@ def parse_receptor_pdbqt(source: str | Path, is_string: bool = False) -> Recepto
         xs_types=xs_types[heavy].astype(np.int32, copy=True),
         all_coords=coords,
         all_xs_types=xs_types,
-        charges=all_charges[heavy].astype(np.float32, copy=True),
         all_charges=all_charges,
         all_smina_types=smina_types,
     )
@@ -563,13 +545,11 @@ def parse_ligand_pdbqt(
 
     total_heavy_atoms = subtree_heavy[0]
     num_movable_torsions = 0.0
-    num_heavy_torsions = 0
     for n_idx in range(1, len(flat_nodes)):
         heavy_child = subtree_heavy[n_idx]
         heavy_parent = total_heavy_atoms - heavy_child
         if heavy_child >= 2 and heavy_parent >= 2:
             num_movable_torsions += 1.0
-            num_heavy_torsions += 1
         else:
             num_movable_torsions += 0.5
 
@@ -668,8 +648,6 @@ def parse_ligand_pdbqt(
         charges=charges,
         smina_types=smina_types,
         intra_atom_pairs=intra_atom_pairs,
-        num_heavy_torsions=num_heavy_torsions,
-        num_heavy_atoms=int(total_heavy_atoms),
     )
 
 
