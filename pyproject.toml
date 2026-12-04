@@ -67,6 +67,7 @@ sdist.include = [
 testpaths = ["tests"]
 markers = [
     "oracle: optional tests requiring conda-forge CPU AutoDock Vina reference package",
+    "smina_oracle: optional tests requiring upstream smina binary as parity oracle",
     "slow: longer docking/redocking tests",
 ]
 

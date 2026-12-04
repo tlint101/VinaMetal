@@ -11,7 +11,9 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+
 import numpy as np
+
 from vina_metal.atom_types import (
     SMINA_TYPE_SIZE,
     XS_TYPE_SIZE,
@@ -56,11 +58,17 @@ class ReceptorModel:
     )  # (N_all,) int32
 
     def heavy_atoms_for(self, taxonomy: str = "xs19") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return ``(coords_f32, types_i32, charges_f32)`` sliced by the active taxonomy's mask.
+        """
+        Return receptor heavy-atom coordinates, types, and charges for the active taxonomy.
 
         Slicing from ``all_coords``/``all_charges`` using the active taxonomy's ``types >= 0``
         mask prevents misalignment for elements whose inclusion differs between ``xs19`` and
         ``smina`` (such as ``At`` or ``B``).
+
+        :param taxonomy: str
+            Atom typing taxonomy: ``"xs19"`` (default) or ``"smina"``.
+        :return: tuple[np.ndarray, np.ndarray, np.ndarray]
+            Contiguous ``(coords_f32, types_i32, charges_f32)`` arrays for active heavy atoms.
         """
         tax = taxonomy.strip().lower()
         if tax == "xs19":
@@ -133,22 +141,53 @@ class LigandModel:
 
     @property
     def num_atoms(self) -> int:
+        """
+        Total number of parsed atoms in the ligand (including polar hydrogens).
+
+        :return: int
+            Atom count.
+        """
         return int(len(self.xs_types))
 
     @property
     def num_nodes(self) -> int:
+        """
+        Number of rigid torsion-tree segments (root plus all branches).
+
+        :return: int
+            Node count.
+        """
         return len(self.nodes)
 
     @property
     def active_xs_types(self) -> list[int]:
+        """
+        Sorted unique Vina X-Score (``xs19``) atom types present in the ligand.
+
+        :return: list[int]
+            Non-negative XS atom type indices.
+        """
         return sorted({int(t) for t in self.xs_types if t >= 0})
 
     @property
     def active_smina_types(self) -> list[int]:
+        """
+        Sorted unique unified SMINA heavy-atom types present in the ligand.
+
+        :return: list[int]
+            Non-negative SMINA atom type indices.
+        """
         return sorted({int(t) for t in self.smina_types if t >= 0})
 
     def intra_pairs_for(self, taxonomy: str = "xs19") -> np.ndarray:
-        """Return ``(N_intra, 3) int32`` ``[atom_i, atom_j, pair_type_idx]`` for ``taxonomy``."""
+        """
+        Return intramolecular interacting heavy-atom pairs indexed for ``taxonomy``.
+
+        :param taxonomy: str
+            Atom typing taxonomy: ``"xs19"`` (default) or ``"smina"``.
+        :return: np.ndarray
+            ``(N_intra, 3)`` ``int32`` array of ``[atom_i, atom_j, pair_type_idx]`` rows.
+        """
         tax = taxonomy.strip().lower()
         if tax == "xs19":
             return self.intra_pairs
@@ -174,11 +213,17 @@ class LigandModel:
 
 
 def _parse_charge_from_atom_line(line: str) -> float:
-    """Parse PDBQT partial charge from 1-indexed columns 69..76 (``line[68:76]``).
+    """
+    Parse partial atomic charge from PDBQT 1-indexed columns 69..76 (``line[68:76]``).
 
-    Matches upstream SMINA/AutoDock ``parse_pdbqt.cpp`` (8-character field), with a safe
-    whitespace-token fallback for non-fixed-width lines and ``0.0`` default for uncharged
-    or truncated PDBQT lines (never mistaking occupancy/B-factor for charge).
+    Matches upstream SMINA/AutoDock ``parse_pdbqt.cpp`` (8-character field; Koes et al.,
+    JCIM 2013), with a whitespace-token fallback for non-fixed-width lines and ``0.0``
+    default for uncharged or truncated lines (never mistaking occupancy/B-factor for charge).
+
+    :param line: str
+        Raw ``ATOM`` or ``HETATM`` line from a PDBQT file.
+    :return: float
+        Parsed partial atomic charge in elementary charge units (``0.0`` if absent).
     """
     if len(line) >= 76:
         raw = line[68:76].strip()
@@ -201,6 +246,14 @@ def _parse_charge_from_atom_line(line: str) -> float:
 
 
 def _parse_atom_line(line: str) -> PDBQTAtomRecord:
+    """
+    Parse a single PDBQT ``ATOM`` or ``HETATM`` line into a ``PDBQTAtomRecord``.
+
+    :param line: str
+        Raw fixed-width PDBQT atom line.
+    :return: PDBQTAtomRecord
+        Parsed serial, name, 3D coordinates, partial charge, and AutoDock4 atom type.
+    """
     serial = int(line[6:11].strip())
     name = line[12:16].strip()
     x = float(line[30:38].strip())
@@ -228,7 +281,21 @@ def _parse_atom_line(line: str) -> PDBQTAtomRecord:
 
 
 def parse_receptor_pdbqt(source: str | Path, is_string: bool = False) -> ReceptorModel:
-    """Parse a rigid receptor PDBQT file or string and assign Vina XS & SMINA atom types."""
+    """
+    Parse a rigid receptor PDBQT file or string and assign Vina XS and SMINA atom types.
+
+    Extracts coordinates, partial charges (columns 69..76), covalent bond connectivity,
+    and both 19-type XS (Trott & Olson, J. Comput. Chem. 2010) and 26-type unified SMINA
+    (Koes et al., JCIM 2013; Huey et al., JCC 2007) heavy-atom assignments.
+
+    :param source: str or Path
+        Path to a receptor ``.pdbqt`` file, or raw PDBQT text when ``is_string=True``.
+    :param is_string: bool
+        If True, treat ``source`` as an in-memory PDBQT string rather than a file path
+        (default: False).
+    :return: ReceptorModel
+        Parsed rigid receptor model ready for Metal affinity grid generation.
+    """
     text = str(source) if is_string else Path(source).read_text(encoding="utf-8", errors="replace")
     records: list[PDBQTAtomRecord] = []
     for line in text.splitlines():
@@ -261,7 +328,20 @@ def parse_receptor_pdbqt(source: str | Path, is_string: bool = False) -> Recepto
 
 
 def _graph_distances_up_to(adj: list[list[int]], max_depth: int = 3) -> list[set[int]]:
-    """For each atom, return the set of atoms within ``max_depth`` covalent bonds (1-2, 1-3, 1-4)."""
+    """
+    Compute for each atom the set of atoms within ``max_depth`` covalent bonds.
+
+    Used to exclude 1-2, 1-3, and 1-4 covalently connected pairs from intramolecular
+    non-bonded interactions (Trott & Olson, J. Comput. Chem. 2010).
+
+    :param adj: list[list[int]]
+        Undirected covalent bond adjacency list of length ``N``.
+    :param max_depth: int
+        Maximum bond-graph hop distance to include (default: 3, covering 1-2/1-3/1-4 pairs).
+    :return: list[set[int]]
+        List of length ``N`` where entry ``i`` contains all atom indices within
+        ``max_depth`` bonds of atom ``i`` (including ``i`` itself).
+    """
     n = len(adj)
     excluded: list[set[int]] = []
     for start in range(n):
@@ -284,7 +364,25 @@ def parse_ligand_pdbqt(
     is_string: bool = False,
     name: str | None = None,
 ) -> LigandModel:
-    """Parse a flexible ligand PDBQT file or string into a flattened GPU-ready ``LigandModel``."""
+    """
+    Parse a flexible ligand PDBQT file or string into a flattened GPU-ready ``LigandModel``.
+
+    Builds the topological torsion tree from ``ROOT``/``BRANCH``/``ENDBRANCH`` records,
+    parses partial charges (columns 69..76), assigns both Vina XS (Trott & Olson,
+    J. Comput. Chem. 2010) and SMINA (Koes et al., JCIM 2013) heavy-atom types, counts
+    movable torsions, and precomputes non-excluded intramolecular interacting pairs.
+
+    :param source: str or Path
+        Path to a ligand ``.pdbqt`` file, or raw PDBQT text when ``is_string=True``.
+    :param is_string: bool
+        If True, treat ``source`` as an in-memory PDBQT string rather than a file path
+        (default: False).
+    :param name: str or None
+        Optional explicit ligand name overriding ``REMARK  Name =`` or the filename stem
+        (default: None).
+    :return: LigandModel
+        Parsed flexible ligand with flattened torsion nodes, charges, and intra pairs.
+    """
     if is_string:
         text = str(source)
         lig_name = name or "ligand"
@@ -583,7 +681,24 @@ def format_pose_pdbqt(
     rmsd_lb: float = 0.0,
     rmsd_ub: float = 0.0,
 ) -> str:
-    """Render one docked pose as a standard AutoDock Vina ``MODEL ... ENDMDL`` PDBQT block."""
+    """
+    Render one docked pose as a standard AutoDock Vina ``MODEL ... ENDMDL`` PDBQT block.
+
+    :param ligand: LigandModel
+        Parsed ligand template providing original PDBQT records and atom line mapping.
+    :param world_coords: np.ndarray
+        Docked 3D atom coordinates of shape ``(N_atoms, 3)`` in Angstroms.
+    :param model_num: int
+        1-based ``MODEL`` record index.
+    :param affinity: float
+        Predicted binding affinity in kcal/mol written to ``REMARK VINA RESULT``.
+    :param rmsd_lb: float
+        Symmetry-aware lower-bound RMSD relative to mode 1 in Angstroms (default: 0.0).
+    :param rmsd_ub: float
+        Atom-by-atom upper-bound RMSD relative to mode 1 in Angstroms (default: 0.0).
+    :return: str
+        Formatted multi-line PDBQT ``MODEL ... ENDMDL`` block ending with a newline.
+    """
     out_lines = list(ligand.source_lines)
     # Strip any incoming MODEL / ENDMDL / old VINA RESULT remarks
     coord_by_line: dict[int, tuple[float, float, float]] = {}

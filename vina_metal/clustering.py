@@ -5,9 +5,12 @@ Matches AutoDock Vina's ``output_container``, ``rmsd_upper_bound``, and
 """
 
 from __future__ import annotations
-import numpy as np
+
 from collections.abc import Callable
 from dataclasses import dataclass
+
+import numpy as np
+
 from vina_metal.scoring import conf_independent
 
 
@@ -25,7 +28,16 @@ class DockedPose:
 
 
 def rmsd_upper_bound(coords_a: np.ndarray, coords_b: np.ndarray) -> float:
-    """Atom-by-atom RMSD (matching AutoDock Vina's ``rmsd_upper_bound``)."""
+    """
+    Compute atom-by-atom RMSD matching AutoDock Vina's ``rmsd_upper_bound``.
+
+    :param coords_a: np.ndarray
+        First coordinate set of shape ``(N, 3)`` in Angstroms.
+    :param coords_b: np.ndarray
+        Second coordinate set of shape ``(N, 3)`` in Angstroms.
+    :return: float
+        Root-mean-square deviation in Angstroms.
+    """
     diff = coords_a - coords_b
     return float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
 
@@ -35,7 +47,21 @@ def _rmsd_lb_asymmetric(
     coords_b: np.ndarray,
     types: np.ndarray,
 ) -> float:
-    """For each atom in ``a``, distance to nearest atom of same type in ``b``."""
+    """
+    Compute one-way type-matched nearest-neighbor RMSD from ``coords_a`` to ``coords_b``.
+
+    For each atom in ``coords_a``, finds the minimum squared distance to any atom of the
+    same type in ``coords_b``.
+
+    :param coords_a: np.ndarray
+        Query heavy-atom coordinates of shape ``(N, 3)`` in Angstroms.
+    :param coords_b: np.ndarray
+        Reference heavy-atom coordinates of shape ``(N, 3)`` in Angstroms.
+    :param types: np.ndarray
+        Integer atom type labels of shape ``(N,)`` used for symmetry matching.
+    :return: float
+        Asymmetric lower-bound RMSD in Angstroms (0.0 for empty coordinate arrays).
+    """
     n = len(coords_a)
     if n == 0:
         return 0.0
@@ -52,7 +78,18 @@ def rmsd_lower_bound(
     coords_b: np.ndarray,
     types: np.ndarray,
 ) -> float:
-    """Symmetric element/type-matched lower-bound RMSD (matching AutoDock Vina)."""
+    """
+    Compute symmetric element/type-matched lower-bound RMSD matching AutoDock Vina.
+
+    :param coords_a: np.ndarray
+        First heavy-atom coordinate set of shape ``(N, 3)`` in Angstroms.
+    :param coords_b: np.ndarray
+        Second heavy-atom coordinate set of shape ``(N, 3)`` in Angstroms.
+    :param types: np.ndarray
+        Integer atom type labels of shape ``(N,)`` used for symmetry matching.
+    :return: float
+        Symmetric lower-bound RMSD in Angstroms.
+    """
     return max(
         _rmsd_lb_asymmetric(coords_a, coords_b, types),
         _rmsd_lb_asymmetric(coords_b, coords_a, types),
@@ -70,9 +107,11 @@ def cluster_and_rank_poses(
     min_rmsd: float = 1.0,
     conf_indep_fn: Callable[[float], float] | None = None,
 ) -> list[DockedPose]:
-    """Deduplicate, re-reference intra energy, rank, and compute RMSD bounds.
+    """
+    Deduplicate, re-reference intra energy, rank, and compute RMSD bounds for docked poses.
 
-    Matches AutoDock Vina 1.2 & SMINA post-search pose selection:
+    Matches AutoDock Vina 1.2 & SMINA post-search pose selection (Trott & Olson, JCC 2010;
+    Koes et al., JCIM 2013):
     1. Sort candidates by total raw energy ``e_inter + e_intra``.
     2. Greedily keep poses separated by at least ``min_rmsd`` (heavy-atom RMSD lower bound).
     3. Re-reference intramolecular energy relative to the top pose's ``e_intra``:
@@ -80,6 +119,28 @@ def cluster_and_rank_poses(
        (or legacy ``conf_independent(raw_score, num_movable_torsions, rot_weight)`` when ``None``).
     4. Filter to ``affinity <= best_affinity + energy_range`` and top ``num_modes``.
     5. Compute ``rmsd_lb`` and ``rmsd_ub`` relative to mode 1.
+
+    :param candidates: list[DockedPose]
+        Raw candidate poses produced by Monte Carlo / local minimization chains.
+    :param heavy_mask: np.ndarray
+        Boolean mask of shape ``(N_atoms,)`` selecting heavy atoms for RMSD calculations.
+    :param xs_types: np.ndarray
+        Atom type indices of shape ``(N_atoms,)`` in the active scoring taxonomy.
+    :param num_movable_torsions: float
+        Effective movable torsion count used by the fallback Vina entropy divisor.
+    :param rot_weight: float
+        Fallback Vina rotatable-bond weight when ``conf_indep_fn`` is ``None`` (default: 0.05846).
+    :param num_modes: int
+        Maximum number of distinct binding modes to retain (default: 9).
+    :param energy_range: float
+        Maximum affinity gap above the best mode in kcal/mol (default: 3.0).
+    :param min_rmsd: float
+        Minimum heavy-atom RMSD lower bound separating retained modes in Angstroms (default: 1.0).
+    :param conf_indep_fn: Callable[[float], float] or None
+        Optional conformation-independent affinity evaluator mapping re-referenced raw energy
+        to final binding affinity (kcal/mol). Uses ``conf_independent()`` if ``None``.
+    :return: list[DockedPose]
+        Deduplicated, ranked binding modes with populated ``affinity``, ``rmsd_lb``, and ``rmsd_ub``.
     """
     if not candidates:
         return []

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+
 import numpy as np
 
 # ============================================================================
@@ -255,7 +256,16 @@ XS_VINARDO_VDW_RADII = np.array(
 
 
 def parse_ad_type(label: str) -> tuple[int, bool]:
-    """Return ``(ad_type, is_non_ad_metal)`` for a PDBQT atom-type string."""
+    """
+    Parse a PDBQT AutoDock4 atom-type label into its type index and metal flag.
+
+    :param label: str
+        Atom-type string from columns 78-79 of a PDBQT ``ATOM``/``HETATM`` record.
+    :return: tuple[int, bool]
+        ``(ad_type, is_non_ad_metal)`` where ``ad_type`` is an ``AD_TYPE_*`` index
+        (or ``AD_TYPE_SIZE`` for non-AD metals) and ``is_non_ad_metal`` is True for
+        metal elements outside the standard AD4 set.
+    """
     s = label.strip()
     if s in AD_NAME_TO_TYPE:
         return AD_NAME_TO_TYPE[s], False
@@ -269,31 +279,92 @@ def parse_ad_type(label: str) -> tuple[int, bool]:
 
 
 def ad_is_hydrogen(ad: int) -> bool:
+    """
+    Check whether an AutoDock4 atom type index represents hydrogen (``H`` or ``HD``).
+
+    :param ad: int
+        AutoDock4 atom type index.
+    :return: bool
+        True if ``ad`` is ``AD_TYPE_H`` or ``AD_TYPE_HD``.
+    """
     return ad == AD_TYPE_H or ad == AD_TYPE_HD
 
 
 def ad_is_heteroatom(ad: int) -> bool:
+    """
+    Check whether an AutoDock4 atom type index is a heavy heteroatom (not C, A, H, or HD).
+
+    :param ad: int
+        AutoDock4 atom type index.
+    :return: bool
+        True if ``ad`` is a valid AD4 heavy heteroatom type.
+    """
     return ad not in (AD_TYPE_A, AD_TYPE_C, AD_TYPE_H, AD_TYPE_HD) and ad < AD_TYPE_SIZE
 
 
 def xs_is_hydrophobic(xs: int) -> bool:
+    """
+    Check whether a Vina X-Score (``XS``) atom type is hydrophobic.
+
+    :param xs: int
+        X-Score atom type index (``0..XS_TYPE_SIZE-1``).
+    :return: bool
+        True for ``C_H``, ``F_H``, ``Cl_H``, ``Br_H``, or ``I_H``.
+    """
     return xs in (XS_TYPE_C_H, XS_TYPE_F_H, XS_TYPE_Cl_H, XS_TYPE_Br_H, XS_TYPE_I_H)
 
 
 def xs_is_acceptor(xs: int) -> bool:
+    """
+    Check whether a Vina X-Score (``XS``) atom type is an H-bond acceptor.
+
+    :param xs: int
+        X-Score atom type index (``0..XS_TYPE_SIZE-1``).
+    :return: bool
+        True for ``N_A``, ``N_DA``, ``O_A``, or ``O_DA``.
+    """
     return xs in (XS_TYPE_N_A, XS_TYPE_N_DA, XS_TYPE_O_A, XS_TYPE_O_DA)
 
 
 def xs_is_donor(xs: int) -> bool:
+    """
+    Check whether a Vina X-Score (``XS``) atom type is an H-bond donor.
+
+    :param xs: int
+        X-Score atom type index (``0..XS_TYPE_SIZE-1``).
+    :return: bool
+        True for ``N_D``, ``N_DA``, ``O_D``, ``O_DA``, or ``Met_D``.
+    """
     return xs in (XS_TYPE_N_D, XS_TYPE_N_DA, XS_TYPE_O_D, XS_TYPE_O_DA, XS_TYPE_Met_D)
 
 
 def xs_h_bond_possible(t1: int, t2: int) -> bool:
+    """
+    Check whether two Vina X-Score (``XS``) atom types form an H-bond donor-acceptor pair.
+
+    :param t1: int
+        First X-Score atom type index.
+    :param t2: int
+        Second X-Score atom type index.
+    :return: bool
+        True if one type is an XS donor and the other is an XS acceptor.
+    """
     return (xs_is_donor(t1) and xs_is_acceptor(t2)) or (xs_is_donor(t2) and xs_is_acceptor(t1))
 
 
 def triangular_pair_index(t1: int, t2: int, num_types: int = XS_TYPE_SIZE) -> int:
-    """Symmetric upper-triangular index for atom type pair ``(t1, t2)``."""
+    """
+    Compute the symmetric upper-triangular lookup index for an atom-type pair.
+
+    :param t1: int
+        First atom type index (``0..num_types-1``).
+    :param t2: int
+        Second atom type index (``0..num_types-1``).
+    :param num_types: int
+        Total number of atom types in the active taxonomy (default: ``XS_TYPE_SIZE``).
+    :return: int
+        Flat upper-triangular pair index in ``[0, num_types * (num_types + 1) // 2)``.
+    """
     a, b = (t1, t2) if t1 <= t2 else (t2, t1)
     return a * num_types - (a * (a - 1)) // 2 + (b - a)
 
@@ -304,11 +375,24 @@ def detect_covalent_bonds(
     non_ad_metals: np.ndarray,
     extra_bonds: list[tuple[int, int]] | None = None,
 ) -> list[list[int]]:
-    """Detect covalent bonds using AutoDock Vina's exact distance criterion.
+    """
+    Detect covalent bonds using AutoDock Vina's exact covalent-radius distance criterion.
 
-    Two atoms ``i`` and ``j`` are covalently bonded if:
-        ``dist(i, j) <= 1.1 * (cov_radius(i) + cov_radius(j))``
-    Matches ``model::assign_bonds`` in AutoDock Vina.
+    Two atoms ``i`` and ``j`` are covalently bonded if
+    ``dist(i, j) <= 1.1 * (cov_radius(i) + cov_radius(j))``, matching
+    ``model::assign_bonds`` in AutoDock Vina (Trott & Olson, J. Comput. Chem. 2010).
+
+    :param coords: np.ndarray
+        Atom Cartesian coordinates of shape ``(N, 3)`` in Angstroms.
+    :param ad_types: np.ndarray
+        Integer AutoDock4 atom type indices of shape ``(N,)``.
+    :param non_ad_metals: np.ndarray
+        Boolean mask of shape ``(N,)`` indicating non-AD metal atoms.
+    :param extra_bonds: list[tuple[int, int]] or None
+        Optional explicit ``(atom_i, atom_j)`` bonded pairs (e.g., from ``BRANCH``
+        records) added unconditionally to the adjacency list (default: None).
+    :return: list[list[int]]
+        Undirected covalent adjacency list of length ``N``.
     """
     from scipy.spatial import cKDTree
 
@@ -353,9 +437,11 @@ def assign_xs_types(
     non_ad_metals: np.ndarray,
     adjacency: list[list[int]],
 ) -> np.ndarray:
-    """Assign AutoDock Vina X-Score (``XS``) types from AD4 types + covalent neighbors.
+    """
+    Assign AutoDock Vina X-Score (``XS``) atom types from AD4 types and covalent neighbors.
 
-    Exact match to ``model::assign_types`` in AutoDock Vina:
+    Exact match to ``model::assign_types`` in AutoDock Vina (Trott & Olson, J. Comput.
+    Chem. 2010):
     - ``H``, ``HD`` -> ``XS_TYPE_IGNORE`` (-1)
     - ``C``, ``A`` -> ``C_P`` if covalently bonded to any heteroatom, else ``C_H``
     - ``N`` -> ``N_D`` if bonded to ``HD``, else ``N_P``
@@ -363,6 +449,15 @@ def assign_xs_types(
     - ``O`` -> ``O_D`` if bonded to ``HD``, else ``O_P``
     - ``OA`` -> ``O_DA`` if bonded to ``HD``, else ``O_A``
     - ``Mg``, ``Mn``, ``Zn``, ``Ca``, ``Fe``, and non-AD metals -> ``Met_D``
+
+    :param ad_types: np.ndarray
+        Integer AutoDock4 atom type indices of shape ``(N,)``.
+    :param non_ad_metals: np.ndarray
+        Boolean mask of shape ``(N,)`` indicating non-AD metal atoms.
+    :param adjacency: list[list[int]]
+        Undirected covalent bond adjacency list of length ``N``.
+    :return: np.ndarray
+        ``(N,)`` ``int32`` array of XS atom type indices (``XS_TYPE_IGNORE`` for ignored atoms).
     """
     n = len(ad_types)
     xs = np.full(n, XS_TYPE_IGNORE, dtype=np.int32)
@@ -833,22 +928,52 @@ SMINA_AD_HETEROATOM = np.array(
 
 
 def smina_is_hydrophobic(smina_type: int) -> bool:
-    """Return True if ``smina_type`` is hydrophobic under SMINA's default taxonomy."""
+    """
+    Check whether a unified SMINA heavy-atom type is hydrophobic.
+
+    :param smina_type: int
+        SMINA heavy-atom type index (``0..SMINA_TYPE_SIZE-1``).
+    :return: bool
+        True if ``smina_type`` is in bounds and hydrophobic under SMINA's default taxonomy.
+    """
     return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_HYDROPHOBE[smina_type])
 
 
 def smina_is_donor(smina_type: int) -> bool:
-    """Return True if ``smina_type`` is a heavy-atom H-bond donor under SMINA's taxonomy."""
+    """
+    Check whether a unified SMINA heavy-atom type is an H-bond donor.
+
+    :param smina_type: int
+        SMINA heavy-atom type index (``0..SMINA_TYPE_SIZE-1``).
+    :return: bool
+        True if ``smina_type`` is in bounds and a heavy-atom H-bond donor.
+    """
     return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_DONOR[smina_type])
 
 
 def smina_is_acceptor(smina_type: int) -> bool:
-    """Return True if ``smina_type`` is a heavy-atom H-bond acceptor under SMINA's taxonomy."""
+    """
+    Check whether a unified SMINA heavy-atom type is an H-bond acceptor.
+
+    :param smina_type: int
+        SMINA heavy-atom type index (``0..SMINA_TYPE_SIZE-1``).
+    :return: bool
+        True if ``smina_type`` is in bounds and a heavy-atom H-bond acceptor.
+    """
     return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_ACCEPTOR[smina_type])
 
 
 def smina_h_bond_possible(t1: int, t2: int) -> bool:
-    """Return True if heavy-atom SMINA types ``(t1, t2)`` form a donor-acceptor H-bond pair."""
+    """
+    Check whether two SMINA heavy-atom types form an H-bond donor-acceptor pair.
+
+    :param t1: int
+        First SMINA heavy-atom type index.
+    :param t2: int
+        Second SMINA heavy-atom type index.
+    :return: bool
+        True if one type is a SMINA donor and the other is a SMINA acceptor.
+    """
     return (smina_is_donor(t1) and smina_is_acceptor(t2)) or (
         smina_is_donor(t2) and smina_is_acceptor(t1)
     )
@@ -873,7 +998,16 @@ class AtomTaxonomy:
     ad_heteroatom: np.ndarray | None = None
 
     def h_bond_possible(self, t1: int, t2: int) -> bool:
-        """Return True if atom types ``(t1, t2)`` form an H-bond donor-acceptor pair."""
+        """
+        Check whether two atom types in this taxonomy form an H-bond donor-acceptor pair.
+
+        :param t1: int
+            First atom type index in ``[0, self.num_types)``.
+        :param t2: int
+            Second atom type index in ``[0, self.num_types)``.
+        :return: bool
+            True if one type is a donor and the other is an acceptor.
+        """
         return bool(
             (self.is_donor[t1] and self.is_acceptor[t2])
             or (self.is_donor[t2] and self.is_acceptor[t1])
@@ -923,7 +1057,14 @@ ATOM_TAXONOMIES: dict[str, AtomTaxonomy] = {
 
 
 def get_atom_taxonomy(name: str) -> AtomTaxonomy:
-    """Look up an ``AtomTaxonomy`` by canonical name (``"xs19"`` or ``"smina"``)."""
+    """
+    Look up an ``AtomTaxonomy`` table by canonical name.
+
+    :param name: str
+        Taxonomy identifier (``"xs19"`` or ``"smina"``, case-insensitive).
+    :return: AtomTaxonomy
+        Physical atom-property table for the requested taxonomy.
+    """
     key = name.strip().lower()
     if key not in ATOM_TAXONOMIES:
         raise ValueError(
@@ -938,9 +1079,11 @@ def assign_smina_types(
     adjacency: list[list[int]],
     ad_labels: Sequence[str] | None = None,
 ) -> np.ndarray:
-    """Assign unified SMINA heavy-atom types from AD4 types + covalent neighbors.
+    """
+    Assign unified SMINA heavy-atom types from AD4 types and covalent neighbors.
 
-    Clean-room implementation of the SMINA/GNINA typing rules (Koes et al., JCIM 2013):
+    Clean-room implementation of the SMINA/GNINA typing rules (Koes et al., JCIM 2013;
+    Huey et al., JCC 2007):
     - ``H``, ``HD``, ``W``, ``G0..G3``, and unsupported ``At`` -> ``SMINA_TYPE_IGNORE`` (-1)
     - ``C`` / ``CG0..CG3`` -> ``AliphaticCarbonXSNonHydrophobe`` if bonded to a heteroatom,
       else ``AliphaticCarbonXSHydrophobe``
@@ -955,6 +1098,19 @@ def assign_smina_types(
     - ``Mg``, ``Mn``, ``Zn``, ``Ca``, ``Fe`` -> element-specific metal types
     - ``Si`` and non-AD metals -> ``GenericMetal``
     - ``B`` (when ``ad_labels`` is supplied) -> ``Boron`` (non-heteroatom)
+
+    :param ad_types: np.ndarray
+        Integer AutoDock4 atom type indices of shape ``(N,)``.
+    :param non_ad_metals: np.ndarray
+        Boolean mask of shape ``(N,)`` indicating non-AD metal atoms.
+    :param adjacency: list[list[int]]
+        Undirected covalent bond adjacency list of length ``N``.
+    :param ad_labels: Sequence[str] or None
+        Optional raw PDBQT AD4 type labels of length ``N`` used to identify Boron
+        (``"B"``) atoms (default: None).
+    :return: np.ndarray
+        ``(N,)`` ``int32`` array of SMINA heavy-atom type indices
+        (``SMINA_TYPE_IGNORE`` for ignored atoms).
     """
     n = len(ad_types)
     if ad_labels is not None and len(ad_labels) != n:

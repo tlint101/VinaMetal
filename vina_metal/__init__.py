@@ -6,7 +6,12 @@ __version__ = "0.1.1"
 
 
 def default_shader_dir() -> Path:
-    """Return the path to bundled Metal (.metal) shader sources."""
+    """
+    Locate the directory containing bundled Metal (``.metal``) shader sources.
+
+    :return: Path
+        Resolved path to the bundled Metal shaders directory.
+    """
     pkg_shaders = Path(__file__).resolve().parent / "shaders"
     if pkg_shaders.is_dir():
         return pkg_shaders

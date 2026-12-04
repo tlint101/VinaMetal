@@ -52,6 +52,12 @@ class DockedSDFRecord:
 
 
 def _require_rdkit() -> tuple[Any, Any, Any]:
+    """
+    Lazily import and return core RDKit chemistry modules.
+
+    :return: tuple[Any, Any, Any]
+        Tuple ``(Chem, AllChem, rdMolTransforms)`` from RDKit.
+    """
     try:
         from rdkit import Chem
         from rdkit.Chem import AllChem, rdMolTransforms
@@ -63,6 +69,12 @@ def _require_rdkit() -> tuple[Any, Any, Any]:
 
 
 def _require_meeko() -> tuple[Any, Any, Any, Any]:
+    """
+    Lazily import and return core Meeko PDBQT preparation and export classes.
+
+    :return: tuple[Any, Any, Any, Any]
+        Tuple ``(MoleculePreparation, PDBQTWriterLegacy, PDBQTMolecule, RDKitMolCreate)``.
+    """
     try:
         import meeko
     except ImportError as exc:
@@ -82,18 +94,18 @@ def prep_receptor(
     savepath: str | Path,
     allow_bad_res: bool = True,
 ) -> Path:
-    """Prepare a rigid receptor PDB/PQR file into PDBQT format via Meeko.
+    """
+    Prepare a rigid receptor PDB/PQR file into PDBQT format via Meeko.
 
-    Parameters
-    ----------
-    receptor:
+    :param receptor: str or Path
         Input protein structure path (``.pdb`` or ``.pqr``).
-    savepath:
+    :param savepath: str or Path
         Destination ``.pdbqt`` file path.
-    allow_bad_res:
-        If ``True`` (default), pass ``-a`` to ``mk_prepare_receptor`` so waters
-        or unrecognized non-standard residues are skipped rather than aborting
-        preparation.
+    :param allow_bad_res: bool
+        If True, pass ``-a`` to ``mk_prepare_receptor`` so waters or unrecognized
+        non-standard residues are skipped rather than aborting (default: True).
+    :return: Path
+        Path to the written receptor ``.pdbqt`` file.
     """
     receptor_path = Path(receptor)
     if not receptor_path.is_file():
@@ -111,7 +123,17 @@ def _prep_receptor_meeko(
     out_path: Path,
     allow_bad_res: bool = True,
 ) -> None:
-    """Convert receptor PDB/PQR -> rigid PDBQT using Meeko (`meeko.cli.mk_prepare_receptor`)."""
+    """
+    Convert a receptor PDB/PQR file into a rigid PDBQT via ``meeko.cli.mk_prepare_receptor``.
+
+    :param receptor_path: Path
+        Existing input receptor ``.pdb`` or ``.pqr`` file path.
+    :param out_path: Path
+        Output ``.pdbqt`` file path.
+    :param allow_bad_res: bool
+        If True, pass ``-a`` to skip unrecognized residues (default: True).
+    :return: None
+    """
     _require_meeko()
     read_flag = "--read_pqr" if receptor_path.suffix.lower() == ".pqr" else "--read_pdb"
     cmd = [
@@ -142,12 +164,25 @@ def prep_smiles(
     metadata: dict[str, Any] | None = None,
     rigid_macrocycles: bool = True,
 ) -> PreparedLigand | None:
-    """Convert a single SMILES string into an in-memory PDBQT ligand via RDKit + Meeko.
+    """
+    Convert a single SMILES string into an in-memory PDBQT ligand via RDKit and Meeko.
 
-    By default ``rigid_macrocycles=True`` keeps macrocycles and 7+-membered rings
-    chemically closed (avoiding AutoDock4 ``CG0``/``G0`` broken-ring glue atoms).
-    Returns ``None`` (with a warning) if the molecule cannot be parsed, 3D-embedded,
-    or converted by Meeko (e.g., unsupported metals or multi-component salts).
+    Returns None (with a warning) if the molecule cannot be parsed, 3D-embedded, or
+    converted by Meeko (e.g., unsupported metals or invalid chemistry).
+
+    :param smiles: str
+        Input SMILES string (for multi-fragment salts, the largest organic fragment is kept).
+    :param name: str
+        Identifier assigned to the prepared ligand (default: ``"ligand"``).
+    :param seed: int
+        Deterministic RDKit ETKDGv3 3D conformer random seed (default: 42).
+    :param metadata: dict[str, Any], optional
+        Optional key-value properties attached to the prepared ligand for SDF export.
+    :param rigid_macrocycles: bool
+        Keep macrocycles and 7+-membered rings chemically closed, avoiding AutoDock4
+        ``CG0``/``G0`` broken-ring glue atoms (default: True).
+    :return: PreparedLigand or None
+        In-memory prepared ligand, or None if preparation failed.
     """
     Chem, AllChem, _ = _require_rdkit()
     MoleculePreparation, PDBQTWriterLegacy, _, _ = _require_meeko()
@@ -191,6 +226,14 @@ def prep_smiles(
 
 
 def _prep_smiles_worker(args: tuple[str, str, int, bool]) -> PreparedLigand | None:
+    """
+    Multiprocessing worker wrapper around ``prep_smiles`` with warnings suppressed.
+
+    :param args: tuple[str, str, int, bool]
+        Packed tuple ``(smiles, name, seed, rigid_macrocycles)``.
+    :return: PreparedLigand or None
+        In-memory prepared ligand, or None if preparation failed.
+    """
     smi, name, seed, rigid_macrocycles = args
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -206,11 +249,28 @@ def prep_compounds(
     n_jobs: int = 1,
     rigid_macrocycles: bool = True,
 ) -> list[PreparedLigand]:
-    """Prepare compounds from a CSV path or pandas DataFrame strictly in memory.
+    """
+    Prepare compounds from a CSV path or pandas DataFrame strictly in memory.
 
-    Adapted from ``MolMiner.docking.Vina.prep_compound``. Does NOT write any
-    per-molecule ``.pdbqt`` files to disk. Set ``n_jobs > 1`` (or ``-1`` for all
-    CPU cores) to parallelize RDKit 3D embedding + Meeko conversion across cores.
+    Adapted from ``MolMiner.docking.Vina.prep_compound``. Does not write per-molecule
+    ``.pdbqt`` files to disk.
+
+    :param input_df: str, Path, or DataFrame
+        Path to a CSV file or a pandas DataFrame containing SMILES and compound IDs.
+    :param smi_col: str
+        Column name containing SMILES strings (default: ``"SMILES"``).
+    :param name_col: str
+        Column name containing compound names/IDs (default: ``"Name"``).
+    :param seed: int
+        Deterministic RDKit 3D conformer random seed (default: 42).
+    :param show_progress: bool
+        Whether to display a ``tqdm`` progress bar when available (default: True).
+    :param n_jobs: int
+        Number of parallel worker processes; ``-1`` uses all CPU cores (default: 1).
+    :param rigid_macrocycles: bool
+        Keep macrocycle rings rigid during Meeko torsion-tree setup (default: True).
+    :return: list[PreparedLigand]
+        Successfully prepared in-memory ligands.
     """
     from concurrent.futures import ProcessPoolExecutor
 
@@ -278,12 +338,27 @@ def prep_sdf_ligand(
     save_sdf: bool = False,
     rigid_macrocycles: bool = True,
 ) -> PreparedLigand:
-    """Prepare a 3D ligand from an ``.sdf`` file (e.g. a co-crystal ligand) into PDBQT.
+    """
+    Prepare a 3D ligand from an ``.sdf`` file (e.g., a co-crystal ligand) into PDBQT.
 
-    Adapted from ``MolMiner.docking.Vina.prep_crystal_lig``. If ``template_smi`` is
-    provided, bond orders are reassigned from the SMILES template while preserving
-    the crystallographic 3D coordinates. If ``savepath`` is omitted, returns the
-    PDBQT string purely in memory without writing to disk.
+    Adapted from ``MolMiner.docking.Vina.prep_crystal_lig``. Preserves crystallographic
+    3D coordinates and returns the PDBQT string purely in memory unless ``savepath`` is given.
+
+    :param sdf_file: str or Path
+        Path to the input 3D ligand ``.sdf`` file.
+    :param name: str, optional
+        Custom ligand name. Defaults to the SDF title or filename stem if None.
+    :param template_smi: str, optional
+        Reference SMILES used to reassign bond orders onto the 3D crystal geometry.
+    :param savepath: str or Path, optional
+        Optional output path to write the prepared ``.pdbqt`` file.
+    :param save_sdf: bool
+        If True and ``savepath`` is given, also write the protonated 3D ``.sdf``
+        (default: False).
+    :param rigid_macrocycles: bool
+        Keep macrocycle rings rigid during Meeko torsion-tree setup (default: True).
+    :return: PreparedLigand
+        Prepared in-memory ligand containing name, PDBQT text, and canonical SMILES.
     """
     Chem, AllChem, _ = _require_rdkit()
     MoleculePreparation, PDBQTWriterLegacy, _, _ = _require_meeko()
@@ -340,9 +415,15 @@ def prep_sdf_ligand(
 
 
 def get_grid_centroid(sdf_file: str | Path) -> tuple[float, float, float]:
-    """Compute the 3D (x, y, z) centroid of the first molecule in an ``.sdf`` file.
+    """
+    Compute the 3D ``(x, y, z)`` centroid of the first molecule in an ``.sdf`` file.
 
     Adapted from ``MolMiner.docking.Vina.get_grid_centroid``.
+
+    :param sdf_file: str or Path
+        Path to the reference co-crystal ligand ``.sdf`` file.
+    :return: tuple[float, float, float]
+        3D centroid coordinates ``(cx, cy, cz)`` in Angstroms.
     """
     Chem, _, rdMolTransforms = _require_rdkit()
     sdf_path = Path(sdf_file)
@@ -356,8 +437,84 @@ def get_grid_centroid(sdf_file: str | Path) -> tuple[float, float, float]:
     return (float(c.x), float(c.y), float(c.z))
 
 
+def get_autobox(
+    ligand_file: str | Path,
+    autobox_add: float = 4.0,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """
+    Compute the SMINA-style bounding-box from a .sdf or .pdbqt ligand.
+
+    :param ligand_file: str or Path
+        Path to the ligand in .sdf or .pdbqt format.
+    :param autobox_add: float
+        Set the box size buffer in Angstroms added to each side of the reference ligand (default: 4.0).
+    :return: tuple[tuple[float, float, float], tuple[float, float, float]]
+        Pair ``(center, box_size)`` where each element is an ``(x, y, z)`` tuple in Angstroms.
+    """
+    buf = float(autobox_add)
+    if not np.isfinite(buf) or buf < 0.0:
+        raise ValueError(f"autobox_add must be finite and >= 0.0 (got {autobox_add!r}).")
+
+    lig_path = Path(ligand_file)
+    if not lig_path.is_file():
+        raise FileNotFoundError(f"Autobox ligand file not found: {lig_path}")
+
+    suffix = lig_path.suffix.lower()
+    if suffix == ".sdf":
+        if lig_path.stat().st_size == 0:
+            raise ValueError(f"No valid 3D molecule found in {lig_path}")
+        Chem, _, _ = _require_rdkit()
+        try:
+            suppl = Chem.SDMolSupplier(str(lig_path), sanitize=False, removeHs=False)
+            mol = next((m for m in suppl if m is not None), None)
+        except OSError as exc:
+            raise ValueError(f"No valid 3D molecule found in {lig_path}") from exc
+        if mol is None or mol.GetNumConformers() == 0:
+            raise ValueError(f"No valid 3D molecule found in {lig_path}")
+        coords = np.asarray(mol.GetConformer().GetPositions(), dtype=np.float64)
+    elif suffix == ".pdbqt":
+        xyz_rows: list[tuple[float, float, float]] = []
+        for line in lig_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(("ATOM  ", "HETATM")):
+                xyz_rows.append(
+                    (
+                        float(line[30:38].strip()),
+                        float(line[38:46].strip()),
+                        float(line[46:54].strip()),
+                    )
+                )
+            elif line.startswith("ENDMDL"):
+                break
+        if not xyz_rows:
+            raise ValueError(f"No ATOM/HETATM coordinates found in {lig_path}")
+        coords = np.asarray(xyz_rows, dtype=np.float64)
+    else:
+        raise ValueError(
+            f"Unsupported autobox ligand format {suffix!r} for '{lig_path}'; expected '.sdf' or '.pdbqt'."
+        )
+
+    if coords.ndim != 2 or coords.shape[0] == 0 or coords.shape[1] != 3 or not np.isfinite(coords).all():
+        raise ValueError(f"No valid finite 3D coordinates found in {lig_path}")
+
+    xyz_min = np.min(coords, axis=0)
+    xyz_max = np.max(coords, axis=0)
+    center = 0.5 * (xyz_min + xyz_max)
+    box_size = (xyz_max - xyz_min) + 2.0 * buf
+    return (
+        (float(center[0]), float(center[1]), float(center[2])),
+        (float(box_size[0]), float(box_size[1]), float(box_size[2])),
+    )
+
+
 def split_pdbqt_models(pdbqt_text: str) -> list[tuple[str, float, float, float]]:
-    """Split a multi-model PDBQT string into ``(model_pdbqt, affinity, rmsd_lb, rmsd_ub)``."""
+    """
+    Split a multi-model PDBQT string into individual pose models and Vina result metrics.
+
+    :param pdbqt_text: str
+        Single- or multi-model docked PDBQT text string.
+    :return: list[tuple[str, float, float, float]]
+        List of ``(model_pdbqt, affinity, rmsd_lb, rmsd_ub)`` tuples in model order.
+    """
     models: list[tuple[str, float, float, float]] = []
     cur_lines: list[str] = []
     in_model = False
@@ -398,7 +555,14 @@ def split_pdbqt_models(pdbqt_text: str) -> list[tuple[str, float, float, float]]
 
 
 def _mol_to_clean_smiles(mol: Any) -> str:
-    """Derive a clean hydrogen-suppressed canonical SMILES from an RDKit Mol."""
+    """
+    Derive a clean hydrogen-suppressed canonical SMILES string from an RDKit Mol.
+
+    :param mol: rdkit.Chem.Mol
+        Input RDKit molecule object.
+    :return: str
+        Canonical SMILES string.
+    """
     Chem, _, _ = _require_rdkit()
     try:
         return str(Chem.MolToSmiles(Chem.RemoveHs(mol)))
@@ -412,11 +576,22 @@ def pdbqt_poses_to_rdkit(
     smiles: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> list[DockedSDFRecord]:
-    """Convert an in-memory multi-model docked PDBQT string to RDKit molecules via Meeko.
+    """
+    Convert an in-memory multi-model docked PDBQT string to RDKit molecules via Meeko.
 
     Never reads or writes temporary ``.pdbqt`` files on disk. Each pose is named
-    ``{compound_name}_{rank}`` and always carries a ``SMILES`` string (using the
-    provided ``smiles`` when available, or deriving canonical SMILES via RDKit).
+    ``{compound_name}_{rank}`` and always carries a ``SMILES`` string.
+
+    :param pdbqt_text: str
+        Multi-model docked PDBQT text string.
+    :param compound_name: str
+        Base compound identifier prefixed to each pose rank.
+    :param smiles: str, optional
+        Original compound SMILES string; derived via RDKit if omitted.
+    :param metadata: dict[str, Any], optional
+        Optional extra properties attached to every exported ``DockedSDFRecord``.
+    :return: list[DockedSDFRecord]
+        Converted 3D RDKit pose records ready for SDF streaming.
     """
     _, _, PDBQTMolecule, RDKitMolCreate = _require_meeko()
 
@@ -458,16 +633,18 @@ def stream_dock_results_sdf(
     records: Iterable[DockedSDFRecord],
     sdf_savepath: str | Path,
 ) -> int:
-    """Stream docked poses directly into a single combined ``.sdf`` file.
+    """
+    Stream docked poses directly into a single combined ``.sdf`` file.
 
-    Each SDF record contains:
-    - Molecule header title (``_Name``): ``{name}_{pose_rank}``
-    - ``SMILES``: compound SMILES string
-    - ``VINA RESULT``: predicted binding affinity (kcal/mol)
-    - ``POSE_RANK``: 1-based pose index
-    - ``RMSD_LB`` / ``RMSD_UB``: Vina RMSD lower/upper bounds vs. best mode (Å)
+    Each SDF record includes ``_Name`` (``{name}_{pose_rank}``), ``SMILES``,
+    ``VINA RESULT`` (kcal/mol), ``POSE_RANK``, ``RMSD_LB``, and ``RMSD_UB``.
 
-    Returns the number of poses written.
+    :param records: Iterable[DockedSDFRecord]
+        Stream of docked RDKit pose records to serialize.
+    :param sdf_savepath: str or Path
+        Destination path for the combined ``.sdf`` file.
+    :return: int
+        Total number of docked poses written to ``sdf_savepath``.
     """
     Chem, _, _ = _require_rdkit()
     out_path = Path(sdf_savepath)
@@ -501,7 +678,14 @@ def stream_dock_results_sdf(
 def iter_pdbqt_results_to_records(
     docked_items: Iterable[tuple[str, str]],
 ) -> Iterator[DockedSDFRecord]:
-    """Lazily convert ``(compound_name, docked_pdbqt_string)`` pairs to ``DockedSDFRecord``s."""
+    """
+    Lazily convert ``(compound_name, docked_pdbqt_string)`` pairs to ``DockedSDFRecord`` items.
+
+    :param docked_items: Iterable[tuple[str, str]]
+        Iterable yielding ``(compound_name, pdbqt_text)`` pairs.
+    :return: Iterator[DockedSDFRecord]
+        Generator yielding converted ``DockedSDFRecord`` instances.
+    """
     for name, pdbqt_text in docked_items:
         yield from pdbqt_poses_to_rdkit(pdbqt_text, name)
 
@@ -512,11 +696,23 @@ def calculate_rmsd(
     query_num: int = 0,
     add_hydrogen: bool = False,
 ) -> float:
-    """Compute symmetry-aware heavy-atom RMSD without superposition (in place).
+    """
+    Compute symmetry-aware heavy-atom RMSD without superposition (in place).
 
     Adapted from ``MolMiner.docking.interactions.calculate_rmsd``. Uses RDKit's
-    ``rdMolAlign.CalcRMS`` (which does NOT align/superpose poses—crucial for redocking
-    validation, since ``AllChem.GetBestRMS`` superposes coordinates!).
+    ``rdMolAlign.CalcRMS`` without coordinate alignment, suitable for redocking validation.
+
+    :param ref_mol: str, Path, or rdkit.Chem.Mol
+        Reference ligand ``.sdf`` path or RDKit Mol object.
+    :param query_mol: str, Path, or rdkit.Chem.Mol
+        Docked query ligand ``.sdf`` path or RDKit Mol object.
+    :param query_num: int
+        0-based conformer/record index to read from ``query_mol`` when it is a file path
+        (default: 0).
+    :param add_hydrogen: bool
+        If True, include explicit hydrogens in the RMSD calculation (default: False).
+    :return: float
+        In-place RMSD in Angstroms.
     """
     Chem, _, _ = _require_rdkit()
     from rdkit.Chem import rdMolAlign
@@ -552,7 +748,14 @@ def calculate_rmsd(
 
 
 def cleanup_temp_pdbqt_files(paths: Iterable[str | Path]) -> int:
-    """Delete temporary `.pdbqt` files immediately after they are no longer needed."""
+    """
+    Delete temporary ``.pdbqt`` files immediately after they are no longer needed.
+
+    :param paths: Iterable[str or Path]
+        File paths to remove; only existing ``.pdbqt`` files are deleted.
+    :return: int
+        Number of ``.pdbqt`` files successfully removed.
+    """
     removed = 0
     for p in paths:
         path = Path(p)

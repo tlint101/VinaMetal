@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 import time
 from pathlib import Path
 
 import click
+from click.core import ParameterSource
 
 from vina_metal.dock import VinaMetal
 from vina_metal.prep import (
-    get_grid_centroid,
+    get_autobox,
     prep_compounds,
     prep_receptor,
     prep_sdf_ligand,
 )
+from vina_metal.scoring import SUPPORTED_SCORING_FUNCTIONS
 
 _CONFIG_OPTION_KEYS: frozenset[str] = frozenset(
     {
@@ -26,6 +29,7 @@ _CONFIG_OPTION_KEYS: frozenset[str] = frozenset(
         "name_col",
         "limit",
         "autobox_ligand",
+        "autobox_add",
         "center_x",
         "center_y",
         "center_z",
@@ -54,7 +58,18 @@ def _load_config_callback(
     _param: click.Parameter,
     value: Path | None,
 ) -> Path | None:
-    """Populate Click's ``default_map`` from a YAML config file (CLI flags override config)."""
+    """
+    Populate Click's ``default_map`` from a YAML config file so CLI flags override config values.
+
+    :param ctx: click.Context
+        Active Click execution context whose ``default_map`` is updated.
+    :param _param: click.Parameter
+        Click option descriptor invoking this callback (unused).
+    :param value: Path, optional
+        Path to the YAML configuration file, or None if ``--config`` was not passed.
+    :return: Path or None
+        The validated config file path, or None if omitted.
+    """
     if value is None:
         return None
 
@@ -118,7 +133,8 @@ def _load_config_callback(
 @click.option("--smi_col", default="SMILES", show_default=True, help="SMILES column name for --smiles_csv.")
 @click.option("--name_col", default="ChEMBL ID", show_default=True, help="Compound ID column name for --smiles_csv.")
 @click.option("--limit", type=int, default=None, help="Limit number of compounds read from --smiles_csv.")
-@click.option("--autobox_ligand", type=click.Path(exists=True, path_type=Path), help="Co-crystal .sdf file to compute box center automatically.")
+@click.option("--autobox_ligand", type=click.Path(exists=True, path_type=Path), help="Co-crystal .sdf or .pdbqt file to compute box center and bounding-box size (+ --autobox_add on each side).")
+@click.option("--autobox_add", type=float, default=4.0, show_default=True, help="Padding (A) added on each side of --autobox_ligand bounding box (overwrites default 20 A box).")
 @click.option("--center_x", type=float, default=None, help="X coordinate of search box center.")
 @click.option("--center_y", type=float, default=None, help="Y coordinate of search box center.")
 @click.option("--center_z", type=float, default=None, help="Z coordinate of search box center.")
@@ -128,7 +144,13 @@ def _load_config_callback(
 @click.option("--exhaustiveness", type=int, default=8, show_default=True, help="Global search exhaustiveness.")
 @click.option("--num_modes", type=int, default=9, show_default=True, help="Maximum binding modes to output.")
 @click.option("--energy_range", type=float, default=3.0, show_default=True, help="Max energy diff from best mode (kcal/mol).")
-@click.option("--scoring", type=click.Choice(["vina", "vinardo"]), default="vina", show_default=True)
+@click.option(
+    "--scoring",
+    type=click.Choice(list(SUPPORTED_SCORING_FUNCTIONS), case_sensitive=False),
+    default="vina",
+    show_default=True,
+    help="Scoring function preset.",
+)
 @click.option("--optimizer", type=click.Choice(["bfgs", "rilc-bfgs", "lbfgs"]), default="bfgs", show_default=True)
 @click.option("--seed", type=int, default=42, show_default=True, help="Deterministic RNG seed.")
 @click.option("--score_only", is_flag=True, help="Score current ligand pose without searching.")
@@ -145,6 +167,7 @@ def main(
     name_col: str,
     limit: int | None,
     autobox_ligand: Path | None,
+    autobox_add: float | None,
     center_x: float | None,
     center_y: float | None,
     center_z: float | None,
@@ -169,12 +192,32 @@ def main(
         click.echo(ctx.get_help())
         return
 
-    if autobox_ligand is not None:
-        cx, cy, cz = get_grid_centroid(autobox_ligand)
-    else:
+    if autobox_ligand is None:
+        if (
+            autobox_add is not None
+            and ctx.get_parameter_source("autobox_add")
+            in (ParameterSource.COMMANDLINE, ParameterSource.DEFAULT_MAP)
+        ):
+            raise click.UsageError("--autobox_add requires --autobox_ligand.")
         if center_x is None or center_y is None or center_z is None:
             raise click.UsageError("Specify --center_x/--center_y/--center_z or --autobox_ligand.")
         cx, cy, cz = center_x, center_y, center_z
+    else:
+        if autobox_add is None or not math.isfinite(autobox_add) or autobox_add < 0.0:
+            raise click.BadParameter(
+                f"autobox_add must be finite and >= 0.0 (got {autobox_add!r}).",
+                param_hint="'--autobox_add'",
+            )
+        try:
+            (cx, cy, cz), (ax, ay, az) = get_autobox(autobox_ligand, autobox_add=autobox_add)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="'--autobox_ligand'") from exc
+        if ctx.get_parameter_source("size_x") != ParameterSource.COMMANDLINE:
+            size_x = ax
+        if ctx.get_parameter_source("size_y") != ParameterSource.COMMANDLINE:
+            size_y = ay
+        if ctx.get_parameter_source("size_z") != ParameterSource.COMMANDLINE:
+            size_z = az
 
     t_start = time.perf_counter()
     engine = VinaMetal(sf_name=scoring, seed=seed, optimizer=optimizer)

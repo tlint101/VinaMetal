@@ -14,7 +14,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+
 import numpy as np
+
 from vina_metal.atom_types import (
     SMINA_AD_VOLUME,
     SMINA_TAXONOMY,
@@ -90,7 +92,17 @@ SUPPORTED_SCORING_FUNCTIONS: tuple[str, ...] = (
 
 
 def resolve_sf_name(sf_name: str) -> str:
-    """Validate and canonicalize a scoring function preset name (``"default" -> "vina"``)."""
+    """
+    Validate and canonicalize a scoring function preset name.
+
+    Maps the SMINA alias ``"default"`` to ``"vina"`` and normalizes casing/whitespace.
+
+    :param sf_name: str
+        Scoring function name (case-insensitive): ``"default"``, ``"vina"``, ``"vinardo"``,
+        ``"ad4_scoring"``, ``"dkoes_scoring"``, ``"dkoes_fast"``, or ``"dkoes_scoring_old"``.
+    :return: str
+        Canonical lowercase scoring function preset name.
+    """
     sf = sf_name.strip().lower()
     if sf not in SUPPORTED_SCORING_FUNCTIONS:
         raise ValueError(
@@ -120,22 +132,47 @@ class ChargeSpec:
 
     @property
     def elec_weight_scale(self) -> float:
-        """Alias for ``elec_weight`` (SMINA uses unit Coulomb scaling 1.0)."""
+        """
+        Return the electrostatic weight scale (alias for ``elec_weight``).
+
+        SMINA uses unit Coulomb scaling (1.0) without a 332.0 kcal/mol conversion factor
+        (Koes et al., JCIM 2013).
+
+        :return: float
+            Electrostatic term weight ``w_elec``.
+        """
         return self.elec_weight
 
     @property
     def flags(self) -> int:
-        """2-bit Metal specialization mask: bit 0 = ``has_solv_q``, bit 1 = ``has_elec``."""
+        """
+        Return the 2-bit Metal shader specialization mask for charge-dependent terms.
+
+        Bit 0 indicates ``has_solv_q`` and bit 1 indicates ``has_elec``.
+
+        :return: int
+            Integer bitmask in ``{0, 1, 2, 3}``.
+        """
         return (1 if self.has_solv_q else 0) | (2 if self.has_elec else 0)
 
     @property
     def extra_grid_channels(self) -> int:
-        """Number of extra scalar 3D grid channels appended after active type maps."""
+        """
+        Return the number of extra scalar 3D grid channels appended after active type maps.
+
+        :return: int
+            Count of additional grid channels (0, 1, or 2 for ``d_grid`` and/or ``e_grid``).
+        """
         return (1 if self.has_solv_q else 0) + (1 if self.has_elec else 0)
 
     @property
     def max_cutoff(self) -> float:
-        """Maximum radial cutoff (Angstroms) among enabled charge terms."""
+        """
+        Return the maximum radial interaction cutoff among enabled charge-dependent terms.
+
+        :return: float
+            Maximum cutoff radius in Angstroms (0.0 if no charge terms are enabled).
+        """
         c2 = 0.0
         if self.has_solv_q:
             c2 = max(c2, self.solv_cutoff_sq)
@@ -166,7 +203,16 @@ class ConfIndependentSpec:
     terms: tuple[ConfIndepTerm, ...]
 
     def evaluate(self, energy: float, num_movable_torsions: float) -> float:
-        """Sequentially apply all conformation-independent terms to ``energy``."""
+        """
+        Sequentially apply all conformation-independent terms to a raw interaction energy.
+
+        :param energy: float
+            Raw pre-entropy interaction energy (kcal/mol).
+        :param num_movable_torsions: float
+            Effective movable torsion count ``N`` for the ligand.
+        :return: float
+            Predicted binding affinity (kcal/mol) after applying all terms in order.
+        """
         x = float(energy)
         n = float(num_movable_torsions)
         for term in self.terms:
@@ -211,34 +257,68 @@ class PrecalcTable:
 
     @property
     def has_charges(self) -> bool:
-        """Return True if this scoring function enables charge-dependent GPU terms."""
+        """
+        Check whether this scoring function enables charge-dependent GPU scoring terms.
+
+        :return: bool
+            True if either charge-dependent solvation or electrostatics is active.
+        """
         return self.charge_spec is not None and (
             self.charge_spec.has_solv_q or self.charge_spec.has_elec
         )
 
     @property
     def max_cutoff(self) -> float:
-        """Maximum interaction cutoff (Angstroms) across table and charge terms."""
+        """
+        Return the maximum radial interaction cutoff across lookup table and charge terms.
+
+        :return: float
+            Maximum interaction cutoff radius in Angstroms.
+        """
         if self.charge_spec is None:
             return self.cutoff
         return max(self.cutoff, self.charge_spec.max_cutoff)
 
     def gpu_smooth_flat(self) -> np.ndarray:
-        """Return contiguous float32 array of shape (num_pairs * num_bins * 2,) for Metal."""
+        """
+        Return the flattened ``(energy, dor)`` smooth lookup table for Metal upload.
+
+        :return: np.ndarray
+            Contiguous ``float32`` 1D array of shape ``(num_pairs * num_bins * 2,)``.
+        """
         return np.ascontiguousarray(self.smooth_table.reshape(-1), dtype=np.float32)
 
     def gpu_fast_flat(self) -> np.ndarray:
-        """Return contiguous float32 array of shape (num_pairs * num_bins,) for Metal."""
+        """
+        Return the flattened midpoint fast lookup table for Metal upload.
+
+        :return: np.ndarray
+            Contiguous ``float32`` 1D array of shape ``(num_pairs * num_bins,)``.
+        """
         return np.ascontiguousarray(self.fast_table.reshape(-1), dtype=np.float32)
 
     def gpu_atom_volumes(self) -> np.ndarray:
-        """Return contiguous float32 atom-volume array for Metal (empty if charge-free)."""
+        """
+        Return the contiguous atomic solvation volume array for Metal upload.
+
+        :return: np.ndarray
+            Contiguous ``float32`` 1D array of atomic volumes (empty array if charge-free).
+        """
         if self.atom_volumes is None:
             return np.zeros(0, dtype=np.float32)
         return np.ascontiguousarray(self.atom_volumes, dtype=np.float32)
 
     def eval_affinity(self, raw_energy: float, ligand: Any) -> float:
-        """Apply conformation-independent terms to ``raw_energy`` for a ligand or torsion count."""
+        """
+        Apply conformation-independent scoring terms to a raw energy for a ligand or torsion count.
+
+        :param raw_energy: float
+            Raw intermolecular (or intra-re-referenced) interaction energy in kcal/mol.
+        :param ligand: LigandModel or float
+            Ligand object exposing ``num_movable_torsions``, or a numeric movable torsion count.
+        :return: float
+            Final predicted binding affinity in kcal/mol.
+        """
         n_tors = (
             float(ligand.num_movable_torsions)
             if hasattr(ligand, "num_movable_torsions")
@@ -255,30 +335,87 @@ class PrecalcTable:
 
 
 def eval_gauss(d: np.ndarray, offset: float, width: float) -> np.ndarray:
-    """Evaluate Vina/SMINA Gaussian steric term ``exp(-((d - offset) / width)^2)``."""
+    """
+    Evaluate the Vina/SMINA Gaussian steric interaction term ``exp(-((d - offset) / width)^2)``.
+
+    :param d: np.ndarray
+        Surface distances ``r - (R_1 + R_2)`` in Angstroms.
+    :param offset: float
+        Gaussian center offset in Angstroms.
+    :param width: float
+        Gaussian width parameter in Angstroms.
+    :return: np.ndarray
+        Unweighted Gaussian term values matching the shape of ``d``.
+    """
     return np.exp(-(((d - offset) / width) ** 2))
 
 
 def eval_repulsion(d: np.ndarray, offset: float = 0.0) -> np.ndarray:
-    """Evaluate Vina/SMINA quadratic steric repulsion ``(d - offset)^2`` for ``d < offset``."""
+    """
+    Evaluate the Vina/SMINA quadratic steric repulsion term ``(d - offset)^2`` for ``d < offset``.
+
+    :param d: np.ndarray
+        Surface distances ``r - (R_1 + R_2)`` in Angstroms.
+    :param offset: float
+        Repulsion onset offset in Angstroms (default: 0.0).
+    :return: np.ndarray
+        Unweighted repulsion values (zero for ``d >= offset``).
+    """
     shifted = d - offset
     return np.where(shifted < 0.0, shifted * shifted, 0.0)
 
 
 def eval_slope_step(d: np.ndarray, good: float, bad: float) -> np.ndarray:
-    """Vectorized piecewise-linear ramp matching Vina/SMINA ``slope_step(bad, good, d)``."""
+    """
+    Evaluate the vectorized piecewise-linear ramp matching Vina/SMINA ``slope_step(bad, good, d)``.
+
+    Returns 1.0 on the ``good`` side, 0.0 on the ``bad`` side, and interpolates linearly between.
+
+    :param d: np.ndarray
+        Surface distances ``r - (R_1 + R_2)`` in Angstroms.
+    :param good: float
+        Threshold surface distance at which the ramp reaches 1.0.
+    :param bad: float
+        Threshold surface distance at which the ramp reaches 0.0.
+    :return: np.ndarray
+        Ramp values clipped to ``[0.0, 1.0]``.
+    """
     if bad < good:
         return np.clip((d - bad) / (good - bad), 0.0, 1.0)
     return np.clip((bad - d) / (bad - good), 0.0, 1.0)
 
 
 def _slope_step(x_bad: float, x_good: float, x: np.ndarray) -> np.ndarray:
-    """Backward-compatible alias matching ``slope_step(x_bad, x_good, x)`` argument order."""
+    """
+    Evaluate ``eval_slope_step`` using legacy Vina ``(x_bad, x_good, x)`` argument order.
+
+    :param x_bad: float
+        Threshold at which the ramp reaches 0.0.
+    :param x_good: float
+        Threshold at which the ramp reaches 1.0.
+    :param x: np.ndarray
+        Input distances or coordinates.
+    :return: np.ndarray
+        Ramp values clipped to ``[0.0, 1.0]``.
+    """
     return eval_slope_step(x, good=x_good, bad=x_bad)
 
 
 def _find_vdw_coefficients(d0: float, depth: float, n: int, m: int) -> tuple[float, float]:
-    """Compute generalized ``n``-``m`` Lennard-Jones coefficients with minimum ``-depth`` at ``d0``."""
+    """
+    Compute generalized ``n``-``m`` Lennard-Jones coefficients with minimum ``-depth`` at ``d0``.
+
+    :param d0: float
+        Equilibrium distance in Angstroms.
+    :param depth: float
+        Positive potential well depth at ``r = d0``.
+    :param n: int
+        Attractive inverse-power exponent.
+    :param m: int
+        Repulsive inverse-power exponent (must differ from ``n``).
+    :return: tuple[float, float]
+        Pair ``(c_n, c_m)`` satisfying ``c_n / r^n + c_m / r^m`` with minimum ``-depth`` at ``d0``.
+    """
     if n == m:
         raise ValueError(f"VDW exponents must differ (got n={n}, m={m}).")
     c_n = (d0**n) * depth * float(m) / float(n - m)
@@ -297,10 +434,32 @@ def eval_vdw(
     cutoff: float = 8.0,
     taxonomy: AtomTaxonomy = SMINA_TAXONOMY,
 ) -> np.ndarray:
-    """Evaluate SMINA generalized capped ``i``-``j`` Lennard-Jones potential.
+    """
+    Evaluate the SMINA generalized capped ``i``-``j`` Lennard-Jones potential.
 
     Uses ``xs_radius`` (``d0 = r_xs[t1] + r_xs[t2]``), fixed well depth ``1.0``,
     and full-``smoothing`` flat-bottom shift (Koes et al., JCIM 2013).
+
+    :param t1: int
+        Atom type index of the first atom in ``taxonomy``.
+    :param t2: int
+        Atom type index of the second atom in ``taxonomy``.
+    :param r: np.ndarray
+        Interatomic distances in Angstroms.
+    :param i: int
+        Attractive inverse-power exponent (default: 6; 4 for ``dkoes_*`` presets).
+    :param j: int
+        Repulsive inverse-power exponent (default: 12; 8 for ``dkoes_*`` presets).
+    :param smoothing: float
+        Flat-bottom smoothing width in Angstroms (default: 0.0).
+    :param cap: float
+        Upper repulsive energy cap in raw term units (default: 100.0).
+    :param cutoff: float
+        Radial cutoff distance in Angstroms beyond which energy is 0.0 (default: 8.0).
+    :param taxonomy: AtomTaxonomy
+        Atom taxonomy supplying van der Waals radii (default: ``SMINA_TAXONOMY``).
+    :return: np.ndarray
+        Unweighted ``float64`` van der Waals energy values matching the shape of ``r``.
     """
     r_arr = np.asarray(r, dtype=np.float64)
     d0 = float(taxonomy.vdw_radii[t1] + taxonomy.vdw_radii[t2])
@@ -335,10 +494,29 @@ def eval_non_dir_h_bond_lj(
     cutoff: float = 8.0,
     taxonomy: AtomTaxonomy = SMINA_TAXONOMY,
 ) -> np.ndarray:
-    """Evaluate SMINA non-directional 10-12 Lennard-Jones hydrogen-bond potential.
+    """
+    Evaluate the SMINA non-directional 10-12 Lennard-Jones hydrogen-bond potential.
 
     Gated by ``taxonomy.h_bond_possible(t1, t2)`` with ``d0 = r_xs[t1] + r_xs[t2] + offset``
-    and fixed well depth ``5.0`` (``5 * [5*(d0/r)^12 - 6*(d0/r)^10]``, min ``-5.0`` at ``d0``).
+    and fixed well depth ``5.0`` (``5 * [5*(d0/r)^12 - 6*(d0/r)^10]``, minimum ``-5.0`` at ``d0``;
+    Koes et al., JCIM 2013).
+
+    :param t1: int
+        Atom type index of the first atom in ``taxonomy``.
+    :param t2: int
+        Atom type index of the second atom in ``taxonomy``.
+    :param r: np.ndarray
+        Interatomic distances in Angstroms.
+    :param offset: float
+        Equilibrium distance offset added to ``r_xs[t1] + r_xs[t2]`` (default: -0.7).
+    :param cap: float
+        Upper repulsive energy cap in raw term units (default: 100.0).
+    :param cutoff: float
+        Radial cutoff distance in Angstroms beyond which energy is 0.0 (default: 8.0).
+    :param taxonomy: AtomTaxonomy
+        Atom taxonomy supplying radii and donor/acceptor flags (default: ``SMINA_TAXONOMY``).
+    :return: np.ndarray
+        Unweighted ``float64`` 10-12 hydrogen-bond energy values (zeros if pair cannot H-bond).
     """
     r_arr = np.asarray(r, dtype=np.float64)
     if not taxonomy.h_bond_possible(t1, t2):
@@ -366,7 +544,29 @@ def eval_ad4_solvation_base(
     cutoff: float = 8.0,
     taxonomy: AtomTaxonomy = SMINA_TAXONOMY,
 ) -> np.ndarray:
-    """Evaluate charge-independent AD4 desolvation ``(S1*V2 + S2*V1) * exp(-r^2 / (4*sigma^2))``."""
+    """
+    Evaluate the charge-independent AutoDock 4 desolvation term.
+
+    Computes ``(S1 * V2 + S2 * V1) * exp(-r^2 / (4 * sigma^2))`` (Huey et al., JCC 2007;
+    Koes et al., JCIM 2013).
+
+    :param t1: int
+        Atom type index of the first atom in ``taxonomy``.
+    :param t2: int
+        Atom type index of the second atom in ``taxonomy``.
+    :param r: np.ndarray
+        Interatomic distances in Angstroms.
+    :param sigma: float
+        Desolvation Gaussian width parameter in Angstroms (3.5 for ``ad4_scoring``,
+        3.6 for ``dkoes_scoring``; default: 3.6).
+    :param cutoff: float
+        Radial cutoff distance in Angstroms beyond which energy is 0.0 (default: 8.0).
+    :param taxonomy: AtomTaxonomy
+        Atom taxonomy supplying ``ad_solvation`` and ``ad_volume`` arrays
+        (default: ``SMINA_TAXONOMY``).
+    :return: np.ndarray
+        Unweighted ``float64`` charge-independent desolvation energies matching the shape of ``r``.
+    """
     r_arr = np.asarray(r, dtype=np.float64)
     if taxonomy.ad_solvation is None or taxonomy.ad_volume is None:
         raise ValueError(f"Taxonomy {taxonomy.name!r} lacks AD4 solvation/volume parameters.")
@@ -387,7 +587,28 @@ def eval_solv_q_pair_cpu(
     r2: float,
     charge_spec: ChargeSpec,
 ) -> float:
-    """Evaluate exact charge-dependent AD4 desolvation energy for a single atom pair."""
+    """
+    Evaluate the weighted charge-dependent AutoDock 4 desolvation energy for one atom pair.
+
+    Computes ``w_solv * (s/q) * (|q1| * v2 + |q2| * v1) * exp(-r^2 / (4 * sigma^2))``
+    (Huey et al., JCC 2007; Koes et al., JCIM 2013).
+
+    :param q1: float
+        Partial charge of atom 1 (in elementary charge units).
+    :param v1: float
+        AutoDock 4 atomic solvation volume of atom 1 (Angstroms^3).
+    :param q2: float
+        Partial charge of atom 2 (in elementary charge units).
+    :param v2: float
+        AutoDock 4 atomic solvation volume of atom 2 (Angstroms^3).
+    :param r2: float
+        Squared interatomic distance in Angstroms^2.
+    :param charge_spec: ChargeSpec
+        Charge scoring parameters specifying ``solv_weight_q``, ``solv_inv_4sigma2``,
+        and ``solv_cutoff_sq``.
+    :return: float
+        Weighted charge-dependent desolvation energy in kcal/mol (0.0 if disabled or outside cutoff).
+    """
     if not charge_spec.has_solv_q or r2 >= charge_spec.solv_cutoff_sq:
         return 0.0
     coeff = charge_spec.solv_weight_q * (abs(q1) * v2 + abs(q2) * v1)
@@ -400,7 +621,24 @@ def eval_elec_pair_cpu(
     r2: float,
     charge_spec: ChargeSpec,
 ) -> float:
-    """Evaluate exact SMINA capped inverse-power electrostatic energy for a single atom pair."""
+    """
+    Evaluate the weighted SMINA capped inverse-power electrostatic energy for one atom pair.
+
+    Computes ``w_elec * q1 * q2 * min(cap, 1 / r^i)`` with unit Coulomb scale 1.0 and
+    radial capping applied before multiplying by ``q1 * q2`` (Koes et al., JCIM 2013).
+
+    :param q1: float
+        Partial charge of atom 1 (in elementary charge units).
+    :param q2: float
+        Partial charge of atom 2 (in elementary charge units).
+    :param r2: float
+        Squared interatomic distance in Angstroms^2.
+    :param charge_spec: ChargeSpec
+        Charge scoring parameters specifying ``elec_order``, ``elec_weight``,
+        ``elec_cap``, and ``elec_cutoff_sq``.
+    :return: float
+        Weighted electrostatic energy in kcal/mol (0.0 if disabled or outside cutoff).
+    """
     if not charge_spec.has_elec or charge_spec.elec_order == 0 or r2 >= charge_spec.elec_cutoff_sq:
         return 0.0
     if charge_spec.elec_order == 1:
@@ -420,11 +658,26 @@ def eval_pair_energy_exact(
     sf_name: str = "vina",
     cutoff: float = 8.0,
 ) -> np.ndarray:
-    """Evaluate exact type-only pairwise energy at distances ``r`` (float64).
+    """
+    Evaluate exact type-only pairwise interaction energy at distances ``r`` in ``float64``.
 
     For charge-dependent presets (``ad4_scoring``, ``dkoes_scoring``), this evaluates all
-    type-only terms plus the charge-independent part of ``ad4_solvation`` (matching what is
-    tabulated into ``PrecalcTable.smooth_table``).
+    type-only terms plus the charge-independent part of ``ad4_solvation``, matching the
+    values tabulated into ``PrecalcTable.smooth_table`` (Trott & Olson, JCC 2010;
+    Quiroga & Villarreal, PLOS ONE 2016; Koes et al., JCIM 2013).
+
+    :param t1: int
+        Atom type index of the first atom in the scoring function's active taxonomy.
+    :param t2: int
+        Atom type index of the second atom in the scoring function's active taxonomy.
+    :param r: np.ndarray
+        Interatomic distances in Angstroms.
+    :param sf_name: str
+        Scoring function preset name (default: ``"vina"``).
+    :param cutoff: float
+        Radial cutoff distance in Angstroms (default: 8.0).
+    :return: np.ndarray
+        Weighted ``float64`` pairwise interaction energies (0.0 for ``r >= cutoff``).
     """
     sf = resolve_sf_name(sf_name)
     r_arr = np.asarray(r, dtype=np.float64)
@@ -512,7 +765,16 @@ def _preset_metadata(
     sf: str,
     cutoff: float,
 ) -> tuple[str, int, float, ChargeSpec | None, np.ndarray | None, ConfIndependentSpec]:
-    """Return ``(taxonomy, num_types, rot_weight, charge_spec, atom_volumes, conf_indep)``."""
+    """
+    Resolve taxonomy, charge specification, atomic volumes, and entropy terms for a preset.
+
+    :param sf: str
+        Canonical lowercase scoring function preset name.
+    :param cutoff: float
+        Radial interaction cutoff in Angstroms.
+    :return: tuple[str, int, float, ChargeSpec | None, np.ndarray | None, ConfIndependentSpec]
+        Tuple ``(taxonomy, num_types, rot_weight, charge_spec, atom_volumes, conf_indep)``.
+    """
     cutoff_sq = cutoff * cutoff
     if sf == "vina":
         rot_w = VINA_WEIGHTS["rot"]
@@ -621,7 +883,24 @@ def build_precalc_table(
     cutoff: float = 8.0,
     cap: float = 1e6,
 ) -> PrecalcTable:
-    """Precompute smooth + fast pairwise lookup tables for Vina, Vinardo, or SMINA presets."""
+    """
+    Precompute smooth and fast pairwise lookup tables for Vina, Vinardo, or SMINA presets.
+
+    Tabulates pairwise ``(energy, dor)`` values on a uniform ``r^2`` grid with resolution
+    ``1 / factor``, matching AutoDock Vina's ``precalculate_element`` layout.
+
+    :param sf_name: str
+        Scoring function preset name (default: ``"vina"``).
+    :param factor: float
+        Number of ``r^2`` lookup bins per square Angstrom (default: 32.0).
+    :param cutoff: float
+        Radial interaction cutoff in Angstroms (default: 8.0).
+    :param cap: float
+        Maximum pairwise energy cap applied before finite-difference differentiation
+        (default: 1e6).
+    :return: PrecalcTable
+        Precalculated lookup table bundle ready for CPU reference scoring or Metal GPU upload.
+    """
     sf = resolve_sf_name(sf_name)
     taxonomy, num_types, rot_weight, charge_spec, atom_volumes, conf_indep = _preset_metadata(
         sf, cutoff=cutoff
@@ -675,12 +954,38 @@ def build_precalc_table(
 
 
 def conf_independent(energy: float, num_movable_torsions: float, rot_weight: float = 0.05846) -> float:
-    """Apply Vina's conformational entropy rotatable-bond divisor."""
+    """
+    Apply AutoDock Vina's conformational entropy rotatable-bond divisor.
+
+    Computes ``energy / (1 + rot_weight * num_movable_torsions)`` (Trott & Olson, JCC 2010).
+
+    :param energy: float
+        Raw interaction energy in kcal/mol.
+    :param num_movable_torsions: float
+        Effective number of movable ligand torsions.
+    :param rot_weight: float
+        Rotatable-bond entropy weight (default: 0.05846).
+    :return: float
+        Entropy-scaled binding affinity in kcal/mol.
+    """
     return float(energy) / (1.0 + rot_weight * float(num_movable_torsions))
 
 
 def eval_precalc_deriv_cpu(table: PrecalcTable, pair_idx: int, r2: float) -> tuple[float, float]:
-    """CPU reference matching ``precalculate_element::eval_deriv``."""
+    """
+    Evaluate linearly interpolated pairwise energy and radial derivative ``(dE/dr) / r`` on CPU.
+
+    Reference implementation matching AutoDock Vina's ``precalculate_element::eval_deriv``.
+
+    :param table: PrecalcTable
+        Precalculated pairwise lookup table.
+    :param pair_idx: int
+        Upper-triangular atom-type pair index into ``table.smooth_table``.
+    :param r2: float
+        Squared interatomic distance in Angstroms^2.
+    :return: tuple[float, float]
+        Pair ``(energy, dor)`` where ``dor = (dE/dr) / r`` (``(0.0, 0.0)`` outside cutoff).
+    """
     if r2 >= table.cutoff_sq:
         return 0.0, 0.0
     u = table.factor * r2
@@ -694,7 +999,20 @@ def eval_precalc_deriv_cpu(table: PrecalcTable, pair_idx: int, r2: float) -> tup
 
 
 def eval_precalc_fast_cpu(table: PrecalcTable, pair_idx: int, r2: float) -> float:
-    """CPU reference matching ``precalculate_element::eval_fast``."""
+    """
+    Evaluate midpoint-tabulated pairwise energy on CPU for affinity grid construction.
+
+    Reference implementation matching AutoDock Vina's ``precalculate_element::eval_fast``.
+
+    :param table: PrecalcTable
+        Precalculated pairwise lookup table.
+    :param pair_idx: int
+        Upper-triangular atom-type pair index into ``table.fast_table``.
+    :param r2: float
+        Squared interatomic distance in Angstroms^2.
+    :return: float
+        Fast-table pairwise energy in kcal/mol (0.0 outside cutoff).
+    """
     if r2 >= table.cutoff_sq:
         return 0.0
     i = int(table.factor * r2)
@@ -712,10 +1030,33 @@ def compute_single_point_cpu(
     receptor_charges: np.ndarray | None = None,
     ligand_charges: np.ndarray | None = None,
 ) -> tuple[float, float, float]:
-    """Direct pairwise CPU reference scorer: returns ``(affinity, inter_raw, intra_raw)``.
+    """
+    Compute exact single-point pairwise intermolecular, intramolecular, and affinity energies on CPU.
 
     Supports both legacy ``xs19`` (``vina``/``vinardo``) and SMINA charge-dependent presets
     (``ad4_scoring``, ``dkoes_scoring``) in ``float64`` precision.
+
+    :param receptor_coords: np.ndarray
+        Receptor heavy-atom 3D coordinates of shape ``(N_rec, 3)``.
+    :param receptor_xs: np.ndarray
+        Receptor atom type indices of shape ``(N_rec,)`` in ``table.taxonomy``.
+    :param ligand_coords: np.ndarray
+        Ligand atom 3D coordinates of shape ``(N_lig, 3)``.
+    :param ligand_xs: np.ndarray
+        Ligand atom type indices of shape ``(N_lig,)`` in ``table.taxonomy`` (``-1`` for ignored atoms).
+    :param intra_pairs: np.ndarray
+        Intramolecular 1-5+ movable atom pair table of shape ``(N_intra, 3)`` storing
+        ``(atom_i, atom_j, pair_type_idx)``.
+    :param table: PrecalcTable
+        Precalculated pairwise lookup table and charge/entropy metadata.
+    :param num_movable_torsions: float
+        Effective movable torsion count for conformation-independent affinity scaling.
+    :param receptor_charges: np.ndarray or None
+        Optional receptor partial charges of shape ``(N_rec,)`` for charge-dependent presets.
+    :param ligand_charges: np.ndarray or None
+        Optional ligand partial charges of shape ``(N_lig,)`` for charge-dependent presets.
+    :return: tuple[float, float, float]
+        Tuple ``(affinity, inter_raw, intra_raw)`` in kcal/mol.
     """
     from scipy.spatial import cKDTree
 
