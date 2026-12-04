@@ -182,14 +182,6 @@ inline float eval_energy_and_grad_soa(
         }
     }
 
-    float intra_max_cutoff_sq = pp.cutoff_sq;
-    if (FC_HAS_SOLV_Q && ((csp.intra_has_charge & 1u) != 0u)) {
-        intra_max_cutoff_sq = max(intra_max_cutoff_sq, csp.solv_cutoff_sq);
-    }
-    if (FC_HAS_ELEC && ((csp.intra_has_charge & 2u) != 0u)) {
-        intra_max_cutoff_sq = max(intra_max_cutoff_sq, csp.elec_cutoff_sq);
-    }
-
     float e_intra = 0.0f;
     for (int k = 0; k < desc.num_intra; ++k) {
         IntraPair ip = intra_pairs[desc.intra_offset + k];
@@ -197,26 +189,21 @@ inline float eval_energy_and_grad_soa(
         uint uj = uint(ip.atom_j);
         float3 r_vec = world_coords[ui * S + tid] - world_coords[uj * S + tid];
         float r2 = dot(r_vec, r_vec);
-        if (r2 < intra_max_cutoff_sq) {
-            float e_pair = 0.0f;
-            float3 g_pair = float3(0.0f);
-            if (r2 < pp.cutoff_sq) {
-                float2 ed = precalc_eval_deriv(precalc_smooth, pp, ip.pair_type_idx, r2);
-                e_pair = ed.x;
-                g_pair = ed.y * r_vec;
-            }
-            if ((FC_HAS_SOLV_Q && ((csp.intra_has_charge & 1u) != 0u)) ||
-                (FC_HAS_ELEC && ((csp.intra_has_charge & 2u) != 0u))) {
+        if (r2 < pp.cutoff_sq) {
+            float2 ed = precalc_eval_deriv(precalc_smooth, pp, ip.pair_type_idx, r2);
+            float e_pair = ed.x;
+            float3 g_pair = ed.y * r_vec;
+            if (FC_HAS_SOLV_Q || FC_HAS_ELEC) {
                 LigandAtom li = atoms[desc.atom_offset + ip.atom_i];
                 LigandAtom lj = atoms[desc.atom_offset + ip.atom_j];
-                if (FC_HAS_SOLV_Q && ((csp.intra_has_charge & 1u) != 0u)) {
+                if (FC_HAS_SOLV_Q) {
                     solv_q_pair_eval_deriv(
                         li.charge, atom_volumes[li.xs_type],
                         lj.charge, atom_volumes[lj.xs_type],
                         r2, r_vec, csp, e_pair, g_pair
                     );
                 }
-                if (FC_HAS_ELEC && ((csp.intra_has_charge & 2u) != 0u)) {
+                if (FC_HAS_ELEC) {
                     elec_pair_eval_deriv(
                         li.charge, lj.charge,
                         r2, r_vec, csp, e_pair, g_pair

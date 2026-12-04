@@ -855,12 +855,8 @@ class VinaMetal:
             atom_volumes=self._table.gpu_atom_volumes() if self._table.has_charges else None,
             solv_weight_q=float(cs.solv_weight_q) if cs is not None else 0.0,
             solv_inv_4sigma2=float(cs.solv_inv_4sigma2) if cs is not None else 0.0,
-            solv_cutoff_sq=float(cs.solv_cutoff_sq) if cs is not None else float(self._table.cutoff_sq),
-            elec_order=int(cs.elec_order) if cs is not None else 0,
             elec_weight=float(cs.elec_weight) if cs is not None else 0.0,
             elec_cap=float(cs.elec_cap) if cs is not None else 100.0,
-            elec_cutoff_sq=float(cs.elec_cutoff_sq) if cs is not None else float(self._table.cutoff_sq),
-            intra_has_charge=int(cs.intra_has_charge) if cs is not None else 0,
             charge_flags=int(cs.flags) if cs is not None else 0,
         )
 

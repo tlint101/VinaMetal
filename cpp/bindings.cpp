@@ -141,11 +141,7 @@ NB_MODULE(_metal_core, m) {
              nb::arg("shader_dir") = "",
              nb::arg("cache_dir") = "")
         .def("device_info", &MetalContext::device_info)
-        .def("compile_source", &MetalContext::compile_source,
-             nb::arg("msl_source"), nb::arg("kernel_names"))
         .def("has_affinity_grids", &MetalContext::has_affinity_grids)
-        .def("affinity_grid_floats", &MetalContext::affinity_grid_floats)
-        .def("active_charge_variant", &MetalContext::active_charge_variant)
         .def(
             "smoke_scale_add",
             [](MetalContext& self, F32_1D arr, float scale, float bias) {
@@ -178,17 +174,26 @@ NB_MODULE(_metal_core, m) {
                std::optional<F32_1D> atom_volumes,
                float solv_weight_q,
                float solv_inv_4sigma2,
-               float solv_cutoff_sq,
-               uint32_t elec_order,
                float elec_weight,
                float elec_cap,
-               float elec_cutoff_sq,
-               uint32_t intra_has_charge,
                uint32_t charge_flags) {
                 size_t n_rec = rec_coords.shape(0);
                 if (rec_coords.shape(1) != 3 || rec_xs_types.shape(0) != n_rec) {
                     throw std::invalid_argument("rec_coords must be (N, 3) matching rec_xs_types.");
                 }
+                auto [ox, oy, oz] = origin;
+                auto [dx, dy, dz] = dims;
+                if (dx < 2 || dy < 2 || dz < 2) {
+                    throw std::invalid_argument("dims must be >= 2 on every axis for trilinear interpolation.");
+                }
+                if (spacing <= 0.0f || cell_size <= 0.0f) {
+                    throw std::invalid_argument("spacing and cell_size must be > 0.");
+                }
+                int32_t n_active = static_cast<int32_t>(active_xs_types.shape(0));
+                if (n_active <= 0) {
+                    throw std::invalid_argument("active_xs_types cannot be empty.");
+                }
+
                 std::vector<ReceptorAtom> rec_atoms(n_rec);
                 const float* rc = rec_coords.data();
                 const int32_t* rt = rec_xs_types.data();
@@ -199,10 +204,7 @@ NB_MODULE(_metal_core, m) {
                     rec_atoms[i].xs_type = static_cast<uint32_t>(rt[i]);
                 }
 
-                auto [ox, oy, oz] = origin;
-                auto [dx, dy, dz] = dims;
                 int32_t total_pts = dx * dy * dz;
-                int32_t n_active = static_cast<int32_t>(active_xs_types.shape(0));
                 int32_t extra_channels = ((charge_flags & 1u) ? 1 : 0) + ((charge_flags & 2u) ? 1 : 0);
 
                 GridParams gp{};
@@ -221,7 +223,7 @@ NB_MODULE(_metal_core, m) {
                 gp.slope = slope;
                 gp.cutoff_sq = cutoff_sq;
                 gp.total_grid_points = total_pts;
-                gp.extra_grid_channels = extra_channels;
+                gp.pad0 = 0;
 
                 auto [cox, coy, coz] = cell_origin;
                 auto [cdx, cdy, cdz] = cell_dims;
@@ -244,13 +246,8 @@ NB_MODULE(_metal_core, m) {
                 ChargeScoringParams csp{};
                 csp.solv_weight_q = solv_weight_q;
                 csp.solv_inv_4sigma2 = solv_inv_4sigma2;
-                csp.solv_cutoff_sq = solv_cutoff_sq;
-                csp.elec_order = elec_order;
                 csp.elec_weight = elec_weight;
                 csp.elec_cap = elec_cap;
-                csp.elec_cutoff_sq = elec_cutoff_sq;
-                csp.intra_has_charge = intra_has_charge;
-                csp.flags = charge_flags;
 
                 const size_t type_out = static_cast<size_t>(n_active) * static_cast<size_t>(total_pts);
                 const size_t full_out =
@@ -282,7 +279,7 @@ NB_MODULE(_metal_core, m) {
                     cell_atom_indices.data(), cell_atom_indices.shape(0),
                     precalc_smooth.data(), precalc_smooth.shape(0),
                     out_ptr, out_copy_floats,
-                    csp, rec_q_ptr, rec_q_len, vol_ptr, vol_len
+                    csp, charge_flags, rec_q_ptr, rec_q_len, vol_ptr, vol_len
                 );
             },
             nb::arg("origin"),
@@ -307,12 +304,8 @@ NB_MODULE(_metal_core, m) {
             nb::arg("atom_volumes") = nb::none(),
             nb::arg("solv_weight_q") = 0.0f,
             nb::arg("solv_inv_4sigma2") = 0.0f,
-            nb::arg("solv_cutoff_sq") = 64.0f,
-            nb::arg("elec_order") = 0u,
             nb::arg("elec_weight") = 0.0f,
             nb::arg("elec_cap") = 100.0f,
-            nb::arg("elec_cutoff_sq") = 64.0f,
-            nb::arg("intra_has_charge") = 0u,
             nb::arg("charge_flags") = 0u
         )
         .def(
@@ -341,6 +334,18 @@ NB_MODULE(_metal_core, m) {
                 auto intra = pack_intra_pairs(intra_pairs);
 
                 size_t num_poses = poses.shape(0);
+                if (pose_ligand_ids.shape(0) != num_poses) {
+                    throw std::invalid_argument("pose_ligand_ids length must match poses rows.");
+                }
+                if (out_energies.shape(0) != num_poses || out_energies.shape(1) != 2) {
+                    throw std::invalid_argument("out_energies must have shape (num_poses, 2).");
+                }
+                if (out_grads.shape(0) != num_poses) {
+                    throw std::invalid_argument("out_grads row count must match poses rows.");
+                }
+                if (out_coords.shape(0) != num_poses || out_coords.shape(1) != max_atoms || out_coords.shape(2) != 3) {
+                    throw std::invalid_argument("out_coords must have shape (num_poses, max_atoms, 3).");
+                }
                 uint32_t pose_stride = static_cast<uint32_t>(poses.shape(1));
                 uint32_t grad_stride = static_cast<uint32_t>(out_grads.shape(1));
 
@@ -405,6 +410,14 @@ NB_MODULE(_metal_core, m) {
                 auto nodes = pack_torsion_nodes(node_geom, node_meta);
                 auto intra = pack_intra_pairs(intra_pairs);
 
+                size_t total_chains = chain_ligand_ids.shape(0);
+                if (inout_poses.shape(0) != total_chains) {
+                    throw std::invalid_argument("inout_poses row count must match chain_ligand_ids length.");
+                }
+                if (out_energies.shape(0) != total_chains || out_energies.shape(1) != 2) {
+                    throw std::invalid_argument("out_energies must have shape (total_chains, 2).");
+                }
+
                 auto [bx0, by0, bz0] = box_min;
                 auto [bx1, by1, bz1] = box_max;
 
@@ -417,7 +430,7 @@ NB_MODULE(_metal_core, m) {
                 sp.box_max_y = by1;
                 sp.box_max_z = bz1;
                 sp.mutation_amplitude = mutation_amplitude;
-                sp.total_chains = static_cast<uint32_t>(chain_ligand_ids.shape(0));
+                sp.total_chains = static_cast<uint32_t>(total_chains);
                 sp.steps_per_chunk = steps_per_chunk;
                 sp.chunk_index = 0u;
                 sp.max_bfgs_iters = max_bfgs_iters;

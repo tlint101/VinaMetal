@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "gpu_types.h"
 
@@ -30,9 +29,6 @@ public:
 
     DeviceInfo device_info() const;
 
-    bool compile_source(const std::string& msl_source,
-                        const std::vector<std::string>& kernel_names);
-
     void smoke_scale_add(float* data, size_t count, float scale, float bias);
 
     // Kernel 1: Compute 3D affinity grids (+ optional d_grid/e_grid) on GPU and retain resident buffers
@@ -53,6 +49,7 @@ public:
         float* out_grids,
         size_t out_grids_floats,
         const ChargeScoringParams& charge_params = ChargeScoringParams{},
+        uint32_t charge_flags = 0u,
         const float* rec_charges = nullptr,
         size_t num_rec_charges = 0,
         const float* atom_volumes = nullptr,
@@ -102,8 +99,6 @@ public:
     );
 
     bool has_affinity_grids() const;
-    size_t affinity_grid_floats() const;
-    uint32_t active_charge_variant() const;
 
 private:
     struct Impl;

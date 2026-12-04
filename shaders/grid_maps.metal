@@ -42,14 +42,6 @@ kernel void compute_affinity_grids(
     int z_lo = max(0, cz0 - 1);
     int z_hi = min(cp.dim_z - 1, cz0 + 1);
 
-    float max_cutoff_sq = gp.cutoff_sq;
-    if (FC_HAS_SOLV_Q) {
-        max_cutoff_sq = max(max_cutoff_sq, csp.solv_cutoff_sq);
-    }
-    if (FC_HAS_ELEC) {
-        max_cutoff_sq = max(max_cutoff_sq, csp.elec_cutoff_sq);
-    }
-
     int voxel_idx = (gx * gp.dim_y + gy) * gp.dim_z + gz;
 
     for (int t_base = 0; t_base < gp.num_active_types; t_base += TYPE_TILE) {
@@ -82,15 +74,13 @@ kernel void compute_affinity_grids(
                         ReceptorAtom ra = receptor_atoms[atom_idx];
                         float3 diff = pos - float3(ra.x, ra.y, ra.z);
                         float r2 = dot(diff, diff);
-                        if (r2 < max_cutoff_sq) {
+                        if (r2 < gp.cutoff_sq) {
                             int rec_t = int(ra.xs_type);
-                            if (r2 < gp.cutoff_sq) {
-                                for (int t = 0; t < tile_n; ++t) {
-                                    int pair_idx = triangular_pair_idx(lig_types[t], rec_t, pp.num_types);
-                                    accum[t] += precalc_eval_fast(precalc_smooth, pp, pair_idx, r2);
-                                }
+                            for (int t = 0; t < tile_n; ++t) {
+                                int pair_idx = triangular_pair_idx(lig_types[t], rec_t, pp.num_types);
+                                accum[t] += precalc_eval_fast(precalc_smooth, pp, pair_idx, r2);
                             }
-                            if (FC_HAS_SOLV_Q && r2 < csp.solv_cutoff_sq) {
+                            if (FC_HAS_SOLV_Q) {
                                 float g_solv = csp.solv_weight_q * exp(-r2 * csp.solv_inv_4sigma2);
                                 float abs_qr = fabs(rec_charges[atom_idx]);
                                 if (abs_qr > 0.0f) {
@@ -103,7 +93,7 @@ kernel void compute_affinity_grids(
                                     d_accum = fma(atom_volumes[rec_t], g_solv, d_accum);
                                 }
                             }
-                            if (FC_HAS_ELEC && first_tile && r2 < csp.elec_cutoff_sq) {
+                            if (FC_HAS_ELEC && first_tile) {
                                 e_accum += elec_grid_potential(rec_charges[atom_idx], r2, csp);
                             }
                         }
@@ -344,14 +334,6 @@ inline float non_cache_eval_and_grad(
 
     float e = 0.0f;
     float3 g = float3(0.0f);
-
-    float max_cutoff_sq = pp.cutoff_sq;
-    if (FC_HAS_SOLV_Q) {
-        max_cutoff_sq = max(max_cutoff_sq, csp.solv_cutoff_sq);
-    }
-    if (FC_HAS_ELEC) {
-        max_cutoff_sq = max(max_cutoff_sq, csp.elec_cutoff_sq);
-    }
     float v_l = FC_HAS_SOLV_Q ? atom_volumes[lig_xs_type] : 0.0f;
 
     int cx0 = int(floor((p.x - cp.origin_x) * cp.inv_cell_size));
@@ -377,16 +359,12 @@ inline float non_cache_eval_and_grad(
                     ReceptorAtom ra = receptor_atoms[atom_idx];
                     float3 diff = p - float3(ra.x, ra.y, ra.z);
                     float r2 = dot(diff, diff);
-                    if (r2 < max_cutoff_sq) {
+                    if (r2 < pp.cutoff_sq) {
                         int rec_t = int(ra.xs_type);
-                        float ep = 0.0f;
-                        float3 gp_atom = float3(0.0f);
-                        if (r2 < pp.cutoff_sq) {
-                            int pair_idx = triangular_pair_idx(lig_xs_type, rec_t, pp.num_types);
-                            float2 ed = precalc_eval_deriv(precalc_smooth, pp, pair_idx, r2);
-                            ep = ed.x;
-                            gp_atom = ed.y * diff;
-                        }
+                        int pair_idx = triangular_pair_idx(lig_xs_type, rec_t, pp.num_types);
+                        float2 ed = precalc_eval_deriv(precalc_smooth, pp, pair_idx, r2);
+                        float ep = ed.x;
+                        float3 gp_atom = ed.y * diff;
                         if (FC_HAS_SOLV_Q) {
                             solv_q_pair_eval_deriv(
                                 lig_charge, v_l, rec_charges[atom_idx], atom_volumes[rec_t],

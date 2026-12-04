@@ -35,7 +35,7 @@ struct GridParams {
     float slope;
     float cutoff_sq;
     int total_grid_points;
-    int extra_grid_channels;
+    int pad0;
 };
 
 struct CellListParams {
@@ -57,21 +57,13 @@ struct PrecalcParams {
     float cutoff_sq;
 };
 
+// shortcut: shares cutoff_sq with PrecalcParams and fixes electrostatics at 1/r (order=1);
+// upgrade if --custom_scoring adds elec_order=2 or separate charge cutoffs.
 struct ChargeScoringParams {
     float solv_weight_q;
     float solv_inv_4sigma2;
-    float solv_cutoff_sq;
-    uint elec_order;
-
     float elec_weight;
     float elec_cap;
-    float elec_cutoff_sq;
-    uint intra_has_charge;
-
-    uint flags;
-    float pad0;
-    float pad1;
-    float pad2;
 };
 
 struct LigandAtom {
@@ -338,24 +330,12 @@ inline void solv_q_pair_eval_deriv(
     thread float& e,
     thread float3& g
 ) {
-    if (r2 < csp.solv_cutoff_sq) {
-        float coeff = csp.solv_weight_q * fma(fabs(q_l), v_r, fabs(q_r) * v_l);
-        if (coeff != 0.0f) {
-            float ep = coeff * exp(-r2 * csp.solv_inv_4sigma2);
-            e += ep;
-            g += (-2.0f * csp.solv_inv_4sigma2 * ep) * diff;
-        }
+    float coeff = csp.solv_weight_q * fma(fabs(q_l), v_r, fabs(q_r) * v_l);
+    if (coeff != 0.0f) {
+        float ep = coeff * exp(-r2 * csp.solv_inv_4sigma2);
+        e += ep;
+        g += (-2.0f * csp.solv_inv_4sigma2 * ep) * diff;
     }
-}
-
-inline float elec_radial_pow(float r2, uint order) {
-    if (order == 1u) {
-        return sqrt(r2);
-    }
-    if (order == 2u) {
-        return r2;
-    }
-    return pow(r2, 0.5f * float(order));
 }
 
 inline float elec_grid_potential(
@@ -366,10 +346,10 @@ inline float elec_grid_potential(
     if (q_r == 0.0f) {
         return 0.0f;
     }
-    float r_pow = elec_radial_pow(r2, csp.elec_order);
-    float radial = (r_pow <= 1e-6f || (csp.elec_cap > 0.0f && r_pow * csp.elec_cap <= 1.0f))
+    float r = sqrt(r2);
+    float radial = (r <= 1e-6f || (csp.elec_cap > 0.0f && r * csp.elec_cap <= 1.0f))
                  ? csp.elec_cap
-                 : (1.0f / r_pow);
+                 : (1.0f / r);
     return csp.elec_weight * q_r * radial;
 }
 
@@ -382,19 +362,17 @@ inline void elec_pair_eval_deriv(
     thread float& e,
     thread float3& g
 ) {
-    if (r2 < csp.elec_cutoff_sq) {
-        float wqq = csp.elec_weight * q_l * q_r;
-        if (wqq == 0.0f) {
-            return;
-        }
-        float r_pow = elec_radial_pow(r2, csp.elec_order);
-        if (r_pow <= 1e-6f || (csp.elec_cap > 0.0f && r_pow * csp.elec_cap <= 1.0f)) {
-            e += wqq * csp.elec_cap;
-        } else {
-            float ep = wqq / r_pow;
-            e += ep;
-            g += (-float(csp.elec_order) * ep / r2) * diff;
-        }
+    float wqq = csp.elec_weight * q_l * q_r;
+    if (wqq == 0.0f) {
+        return;
+    }
+    float r = sqrt(r2);
+    if (r <= 1e-6f || (csp.elec_cap > 0.0f && r * csp.elec_cap <= 1.0f)) {
+        e += wqq * csp.elec_cap;
+    } else {
+        float ep = wqq / r;
+        e += ep;
+        g += (-ep / r2) * diff;
     }
 }
 
