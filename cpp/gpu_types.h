@@ -33,7 +33,7 @@ struct alignas(16) GridParams {
     float slope;
     float cutoff_sq;
     int32_t total_grid_points;
-    int32_t pad0;
+    int32_t extra_grid_channels;  // 0, 1, or 2 (d_grid and/or e_grid appended after type grids)
 };
 static_assert(sizeof(GridParams) == 64, "GridParams size mismatch");
 
@@ -58,6 +58,24 @@ struct alignas(16) PrecalcParams {
 };
 static_assert(sizeof(PrecalcParams) == 16, "PrecalcParams size mismatch");
 
+struct alignas(16) ChargeScoringParams {
+    float solv_weight_q;       // w_solv * (s/q)
+    float solv_inv_4sigma2;    // 1.0f / (4.0f * sigma * sigma) [ad4: 3.5, dkoes: 3.6]
+    float solv_cutoff_sq;      // solvation cutoff^2 (e.g. 64.0f)
+    uint32_t elec_order;       // 0=off, 1=q1*q2*min(cap,1/r), 2=q1*q2*min(cap,1/r^2)
+
+    float elec_weight;         // w_elec (scale=1.0, NO 332.0; ad4_scoring: 0.1465f)
+    float elec_cap;            // radial cap ^ applied to 1/r^i before q1*q2 (100.0f)
+    float elec_cutoff_sq;      // electrostatic cutoff^2 (e.g. 64.0f)
+    uint32_t intra_has_charge; // bit 0: solv_q in intra, bit 1: elec in intra
+
+    uint32_t flags;            // bit 0: has_solv_q, bit 1: has_elec
+    float pad0;
+    float pad1;
+    float pad2;
+};
+static_assert(sizeof(ChargeScoringParams) == 48, "ChargeScoringParams size mismatch");
+
 struct alignas(16) LigandAtom {
     float rel_x;
     float rel_y;
@@ -65,9 +83,9 @@ struct alignas(16) LigandAtom {
     int32_t node_idx;
 
     int32_t grid_type_idx;  // Index into active affinity grid maps, or -1 for H/ignored
-    int32_t xs_type;        // XS atom type [0..num_types-1], or -1 for H/ignored
+    int32_t xs_type;        // Active taxonomy atom type [0..num_types-1], or -1 for H/ignored
     uint32_t flags;
-    uint32_t pad0;
+    float charge;           // Partial charge q (0.0f for charge-free scoring functions)
 };
 static_assert(sizeof(LigandAtom) == 32, "LigandAtom size mismatch");
 

@@ -108,6 +108,9 @@ kernel void score_poses(
     device float3* scratch_v3 [[buffer(18)]],
     device float4* scratch_q4 [[buffer(19)]],
     device float* scratch_pg [[buffer(20)]],
+    constant ChargeScoringParams& csp [[buffer(21)]],
+    device const float* rec_charges [[buffer(22)]],
+    device const float* atom_volumes [[buffer(23)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= sp.num_poses) {
@@ -137,7 +140,8 @@ kernel void score_poses(
     float e_intra = 0.0f;
     bool use_nc = (sp.use_non_cache != 0u);
     eval_energy_and_grad_soa(
-        grids, gp, cp, receptor_atoms, cell_offsets, cell_atom_indices,
+        grids, gp, cp, csp, receptor_atoms, rec_charges, atom_volumes,
+        cell_offsets, cell_atom_indices,
         precalc_smooth, pp, atoms, nodes, intra_pairs, desc,
         pose_soa, S, tid, sp.v_curl, sp.v_curl, use_nc,
         w_coords, a_grads, n_orig, n_quats, n_axis, n_force, n_torque,
@@ -164,7 +168,10 @@ inline float local_minimize_soa(
     device const float* grids,
     constant GridParams& gp,
     constant CellListParams& cp,
+    constant ChargeScoringParams& csp,
     device const ReceptorAtom* receptor_atoms,
+    device const float* rec_charges,
+    device const float* atom_volumes,
     device const int* cell_offsets,
     device const int* cell_atom_indices,
     device const float2* precalc_smooth,
@@ -215,7 +222,8 @@ inline float local_minimize_soa(
     float e_inter = 0.0f;
     float e_intra = 0.0f;
     float f0 = eval_energy_and_grad_soa(
-        grids, gp, cp, receptor_atoms, cell_offsets, cell_atom_indices,
+        grids, gp, cp, csp, receptor_atoms, rec_charges, atom_volumes,
+        cell_offsets, cell_atom_indices,
         precalc_smooth, pp, atoms, nodes, intra_pairs, desc,
         pose_soa, S, tid, v_inter_curl, v_intra_curl, use_non_cache,
         w_coords, a_grads, n_orig, n_quats, n_axis, n_force, n_torque,
@@ -324,7 +332,8 @@ inline float local_minimize_soa(
             alpha_used = alpha;
             apply_pose_step_soa(pose_soa, p, alpha_used, n_tor, S, tid, pose_trial);
             f1 = eval_energy_and_grad_soa(
-                grids, gp, cp, receptor_atoms, cell_offsets, cell_atom_indices,
+                grids, gp, cp, csp, receptor_atoms, rec_charges, atom_volumes,
+                cell_offsets, cell_atom_indices,
                 precalc_smooth, pp, atoms, nodes, intra_pairs, desc,
                 pose_trial, S, tid, v_inter_curl, v_intra_curl, use_non_cache,
                 w_coords, a_grads, n_orig, n_quats, n_axis, n_force, n_torque,
@@ -453,6 +462,9 @@ kernel void dock_mc_chunk(
     device float3* scratch_v3 [[buffer(19)]],
     device float4* scratch_q4 [[buffer(20)]],
     device float* scratch_bfgs [[buffer(21)]],
+    constant ChargeScoringParams& csp [[buffer(22)]],
+    device const float* rec_charges [[buffer(23)]],
+    device const float* atom_volumes [[buffer(24)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= sp.total_chains) {
@@ -512,7 +524,8 @@ kernel void dock_mc_chunk(
             float e_inter = 0.0f;
             float e_intra = 0.0f;
             local_minimize_soa(
-                grids, gp, cp, receptor_atoms, cell_offsets, cell_atom_indices,
+                grids, gp, cp, csp, receptor_atoms, rec_charges, atom_volumes,
+                cell_offsets, cell_atom_indices,
                 precalc_smooth, pp, atoms, nodes, intra_pairs, desc,
                 sp.max_bfgs_iters, sp.optimizer_mode, AUTHENTIC_V, AUTHENTIC_V, use_non_cache,
                 S, tid, cur_pose_soa,
@@ -532,7 +545,8 @@ kernel void dock_mc_chunk(
         float h_inter = 0.0f;
         float h_intra = 0.0f;
         local_minimize_soa(
-            grids, gp, cp, receptor_atoms, cell_offsets, cell_atom_indices,
+            grids, gp, cp, csp, receptor_atoms, rec_charges, atom_volumes,
+            cell_offsets, cell_atom_indices,
             precalc_smooth, pp, atoms, nodes, intra_pairs, desc,
             sp.max_bfgs_iters, sp.optimizer_mode, HUNT_V_INTER, HUNT_V_INTRA, use_non_cache,
             S, tid, cur_pose_soa,
@@ -546,7 +560,8 @@ kernel void dock_mc_chunk(
         float b_inter = 0.0f;
         float b_intra = 0.0f;
         local_minimize_soa(
-            grids, gp, cp, receptor_atoms, cell_offsets, cell_atom_indices,
+            grids, gp, cp, csp, receptor_atoms, rec_charges, atom_volumes,
+            cell_offsets, cell_atom_indices,
             precalc_smooth, pp, atoms, nodes, intra_pairs, desc,
             sp.max_bfgs_iters, sp.optimizer_mode, AUTHENTIC_V, AUTHENTIC_V, use_non_cache,
             S, tid, cand_pose_soa,
@@ -598,7 +613,8 @@ kernel void dock_mc_chunk(
         float cand_inter = 0.0f;
         float cand_intra = 0.0f;
         float cand_total = local_minimize_soa(
-            grids, gp, cp, receptor_atoms, cell_offsets, cell_atom_indices,
+            grids, gp, cp, csp, receptor_atoms, rec_charges, atom_volumes,
+            cell_offsets, cell_atom_indices,
             precalc_smooth, pp, atoms, nodes, intra_pairs, desc,
             sp.max_bfgs_iters, sp.optimizer_mode, HUNT_V_INTER, HUNT_V_INTRA, use_non_cache,
             S, tid, cand_pose_soa,
@@ -619,7 +635,8 @@ kernel void dock_mc_chunk(
                     float a_inter = 0.0f;
                     float a_intra = 0.0f;
                     float a_total = local_minimize_soa(
-                        grids, gp, cp, receptor_atoms, cell_offsets, cell_atom_indices,
+                        grids, gp, cp, csp, receptor_atoms, rec_charges, atom_volumes,
+                        cell_offsets, cell_atom_indices,
                         precalc_smooth, pp, atoms, nodes, intra_pairs, desc,
                         sp.max_bfgs_iters, sp.optimizer_mode, AUTHENTIC_V, AUTHENTIC_V, use_non_cache,
                         S, tid, cand_pose_soa,

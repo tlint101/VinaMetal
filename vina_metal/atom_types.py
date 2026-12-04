@@ -1,10 +1,18 @@
-"""AutoDock4 (AD4) and X-Score (XS) atom typing and van der Waals radii.
+"""AutoDock4 (AD4), X-Score (XS), and SMINA unified atom typing and physical parameters.
 
-Derived from AutoDock Vina (src/lib/atom_constants.h, Apache License 2.0).
+Implementation of published atom-typing rules and physical constants:
+- AutoDock Vina XS atom typing and van der Waals radii (Trott & Olson, J. Comput. Chem. 2010;
+  AutoDock Vina Apache-2.0 specification).
+- AutoDock 4 atomic solvation, volume, and Lennard-Jones parameters (Huey et al.,
+  J. Comput. Chem. 28:1145-1152, 2007).
+- SMINA unified AD4+XS heavy-atom taxonomy and parameters (Koes, Baumgartner & Camacho,
+  J. Chem. Inf. Model. 53:1893-1904, 2013; optional Boron extension from GNINA).
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 import numpy as np
 
 # ============================================================================
@@ -408,3 +416,654 @@ def assign_xs_types(
             xs[i] = XS_TYPE_IGNORE
 
     return xs
+
+
+# ============================================================================
+# SMINA unified heavy-atom taxonomy (25 strict SMINA heavy types + Boron = 26)
+# References: Koes et al. (JCIM 2013); Huey et al. (JCC 2007).
+# Hydrogens (H/HD), waters (W), and dummy glue atoms (G0..G3) map to -1.
+# ============================================================================
+SMINA_TYPE_AliphaticCarbonXSHydrophobe = 0
+SMINA_TYPE_AliphaticCarbonXSNonHydrophobe = 1
+SMINA_TYPE_AromaticCarbonXSHydrophobe = 2
+SMINA_TYPE_AromaticCarbonXSNonHydrophobe = 3
+SMINA_TYPE_Nitrogen = 4
+SMINA_TYPE_NitrogenXSDonor = 5
+SMINA_TYPE_NitrogenXSDonorAcceptor = 6
+SMINA_TYPE_NitrogenXSAcceptor = 7
+SMINA_TYPE_Oxygen = 8
+SMINA_TYPE_OxygenXSDonor = 9
+SMINA_TYPE_OxygenXSDonorAcceptor = 10
+SMINA_TYPE_OxygenXSAcceptor = 11
+SMINA_TYPE_Sulfur = 12
+SMINA_TYPE_SulfurAcceptor = 13
+SMINA_TYPE_Phosphorus = 14
+SMINA_TYPE_Fluorine = 15
+SMINA_TYPE_Chlorine = 16
+SMINA_TYPE_Bromine = 17
+SMINA_TYPE_Iodine = 18
+SMINA_TYPE_Magnesium = 19
+SMINA_TYPE_Manganese = 20
+SMINA_TYPE_Zinc = 21
+SMINA_TYPE_Calcium = 22
+SMINA_TYPE_Iron = 23
+SMINA_TYPE_GenericMetal = 24
+SMINA_TYPE_Boron = 25
+SMINA_TYPE_SIZE = 26
+SMINA_TYPE_IGNORE = XS_TYPE_IGNORE  # -1 (H/HD/W/G0..G3/At omitted from SMINA GPU scoring)
+
+SMINA_TYPE_NAMES: tuple[str, ...] = (
+    "AliphaticCarbonXSHydrophobe",
+    "AliphaticCarbonXSNonHydrophobe",
+    "AromaticCarbonXSHydrophobe",
+    "AromaticCarbonXSNonHydrophobe",
+    "Nitrogen",
+    "NitrogenXSDonor",
+    "NitrogenXSDonorAcceptor",
+    "NitrogenXSAcceptor",
+    "Oxygen",
+    "OxygenXSDonor",
+    "OxygenXSDonorAcceptor",
+    "OxygenXSAcceptor",
+    "Sulfur",
+    "SulfurAcceptor",
+    "Phosphorus",
+    "Fluorine",
+    "Chlorine",
+    "Bromine",
+    "Iodine",
+    "Magnesium",
+    "Manganese",
+    "Zinc",
+    "Calcium",
+    "Iron",
+    "GenericMetal",
+    "Boron",
+)
+
+SMINA_AD_NAMES: tuple[str, ...] = (
+    "C",
+    "C",
+    "A",
+    "A",
+    "N",
+    "N",
+    "NA",
+    "NA",
+    "O",
+    "O",
+    "OA",
+    "OA",
+    "S",
+    "SA",
+    "P",
+    "F",
+    "Cl",
+    "Br",
+    "I",
+    "Mg",
+    "Mn",
+    "Zn",
+    "Ca",
+    "Fe",
+    "M",
+    "B",
+)
+
+# Verified 26x10 per-type physical parameter arrays (Koes et al. 2013; Huey et al. 2007)
+SMINA_AD_RADIUS = np.array(
+    [
+        2.000000,  # AliphaticCarbonXSHydrophobe
+        2.000000,  # AliphaticCarbonXSNonHydrophobe
+        2.000000,  # AromaticCarbonXSHydrophobe
+        2.000000,  # AromaticCarbonXSNonHydrophobe
+        1.750000,  # Nitrogen
+        1.750000,  # NitrogenXSDonor
+        1.750000,  # NitrogenXSDonorAcceptor
+        1.750000,  # NitrogenXSAcceptor
+        1.600000,  # Oxygen
+        1.600000,  # OxygenXSDonor
+        1.600000,  # OxygenXSDonorAcceptor
+        1.600000,  # OxygenXSAcceptor
+        2.000000,  # Sulfur
+        2.000000,  # SulfurAcceptor
+        2.100000,  # Phosphorus
+        1.545000,  # Fluorine
+        2.045000,  # Chlorine
+        2.165000,  # Bromine
+        2.360000,  # Iodine
+        0.650000,  # Magnesium
+        0.650000,  # Manganese
+        0.740000,  # Zinc
+        0.990000,  # Calcium
+        0.650000,  # Iron
+        1.200000,  # GenericMetal
+        2.040000,  # Boron
+    ],
+    dtype=np.float64,
+)
+
+SMINA_AD_DEPTH = np.array(
+    [
+        0.150000,  # AliphaticCarbonXSHydrophobe
+        0.150000,  # AliphaticCarbonXSNonHydrophobe
+        0.150000,  # AromaticCarbonXSHydrophobe
+        0.150000,  # AromaticCarbonXSNonHydrophobe
+        0.160000,  # Nitrogen
+        0.160000,  # NitrogenXSDonor
+        0.160000,  # NitrogenXSDonorAcceptor
+        0.160000,  # NitrogenXSAcceptor
+        0.200000,  # Oxygen
+        0.200000,  # OxygenXSDonor
+        0.200000,  # OxygenXSDonorAcceptor
+        0.200000,  # OxygenXSAcceptor
+        0.200000,  # Sulfur
+        0.200000,  # SulfurAcceptor
+        0.200000,  # Phosphorus
+        0.080000,  # Fluorine
+        0.276000,  # Chlorine
+        0.389000,  # Bromine
+        0.550000,  # Iodine
+        0.875000,  # Magnesium
+        0.875000,  # Manganese
+        0.550000,  # Zinc
+        0.550000,  # Calcium
+        0.010000,  # Iron
+        0.000000,  # GenericMetal
+        0.180000,  # Boron
+    ],
+    dtype=np.float64,
+)
+
+SMINA_AD_SOLVATION = np.array(
+    [
+        -0.001430,  # AliphaticCarbonXSHydrophobe
+        -0.001430,  # AliphaticCarbonXSNonHydrophobe
+        -0.000520,  # AromaticCarbonXSHydrophobe
+        -0.000520,  # AromaticCarbonXSNonHydrophobe
+        -0.001620,  # Nitrogen
+        -0.001620,  # NitrogenXSDonor
+        -0.001620,  # NitrogenXSDonorAcceptor
+        -0.001620,  # NitrogenXSAcceptor
+        -0.002510,  # Oxygen
+        -0.002510,  # OxygenXSDonor
+        -0.002510,  # OxygenXSDonorAcceptor
+        -0.002510,  # OxygenXSAcceptor
+        -0.002140,  # Sulfur
+        -0.002140,  # SulfurAcceptor
+        -0.001100,  # Phosphorus
+        -0.001100,  # Fluorine
+        -0.001100,  # Chlorine
+        -0.001100,  # Bromine
+        -0.001100,  # Iodine
+        -0.001100,  # Magnesium
+        -0.001100,  # Manganese
+        -0.001100,  # Zinc
+        -0.001100,  # Calcium
+        -0.001100,  # Iron
+        -0.001100,  # GenericMetal
+        -0.001100,  # Boron
+    ],
+    dtype=np.float64,
+)
+
+SMINA_AD_VOLUME = np.array(
+    [
+        33.510300,  # AliphaticCarbonXSHydrophobe
+        33.510300,  # AliphaticCarbonXSNonHydrophobe
+        33.510300,  # AromaticCarbonXSHydrophobe
+        33.510300,  # AromaticCarbonXSNonHydrophobe
+        22.449300,  # Nitrogen
+        22.449300,  # NitrogenXSDonor
+        22.449300,  # NitrogenXSDonorAcceptor
+        22.449300,  # NitrogenXSAcceptor
+        17.157300,  # Oxygen
+        17.157300,  # OxygenXSDonor
+        17.157300,  # OxygenXSDonorAcceptor
+        17.157300,  # OxygenXSAcceptor
+        33.510300,  # Sulfur
+        33.510300,  # SulfurAcceptor
+        38.792400,  # Phosphorus
+        15.448000,  # Fluorine
+        35.823500,  # Chlorine
+        42.566100,  # Bromine
+        55.058500,  # Iodine
+        1.560000,  # Magnesium
+        2.140000,  # Manganese
+        1.700000,  # Zinc
+        2.770000,  # Calcium
+        1.840000,  # Iron
+        22.449300,  # GenericMetal
+        12.052000,  # Boron
+    ],
+    dtype=np.float64,
+)
+
+SMINA_COVALENT_RADIUS = np.array(
+    [
+        0.770000,  # AliphaticCarbonXSHydrophobe
+        0.770000,  # AliphaticCarbonXSNonHydrophobe
+        0.770000,  # AromaticCarbonXSHydrophobe
+        0.770000,  # AromaticCarbonXSNonHydrophobe
+        0.750000,  # Nitrogen
+        0.750000,  # NitrogenXSDonor
+        0.750000,  # NitrogenXSDonorAcceptor
+        0.750000,  # NitrogenXSAcceptor
+        0.730000,  # Oxygen
+        0.730000,  # OxygenXSDonor
+        0.730000,  # OxygenXSDonorAcceptor
+        0.730000,  # OxygenXSAcceptor
+        1.020000,  # Sulfur
+        1.020000,  # SulfurAcceptor
+        1.060000,  # Phosphorus
+        0.710000,  # Fluorine
+        0.990000,  # Chlorine
+        1.140000,  # Bromine
+        1.330000,  # Iodine
+        1.300000,  # Magnesium
+        1.390000,  # Manganese
+        1.310000,  # Zinc
+        1.740000,  # Calcium
+        1.250000,  # Iron
+        1.750000,  # GenericMetal
+        0.900000,  # Boron
+    ],
+    dtype=np.float64,
+)
+
+SMINA_XS_RADIUS = np.array(
+    [
+        1.900000,  # AliphaticCarbonXSHydrophobe
+        1.900000,  # AliphaticCarbonXSNonHydrophobe
+        1.900000,  # AromaticCarbonXSHydrophobe
+        1.900000,  # AromaticCarbonXSNonHydrophobe
+        1.800000,  # Nitrogen
+        1.800000,  # NitrogenXSDonor
+        1.800000,  # NitrogenXSDonorAcceptor
+        1.800000,  # NitrogenXSAcceptor
+        1.700000,  # Oxygen
+        1.700000,  # OxygenXSDonor
+        1.700000,  # OxygenXSDonorAcceptor
+        1.700000,  # OxygenXSAcceptor
+        2.000000,  # Sulfur
+        2.000000,  # SulfurAcceptor
+        2.100000,  # Phosphorus
+        1.500000,  # Fluorine
+        1.800000,  # Chlorine
+        2.000000,  # Bromine
+        2.200000,  # Iodine
+        1.200000,  # Magnesium
+        1.200000,  # Manganese
+        1.200000,  # Zinc
+        1.200000,  # Calcium
+        1.200000,  # Iron
+        1.200000,  # GenericMetal
+        1.920000,  # Boron
+    ],
+    dtype=np.float64,
+)
+
+SMINA_XS_HYDROPHOBE = np.array(
+    [
+        True,   # AliphaticCarbonXSHydrophobe
+        False,  # AliphaticCarbonXSNonHydrophobe
+        True,   # AromaticCarbonXSHydrophobe
+        False,  # AromaticCarbonXSNonHydrophobe
+        False,  # Nitrogen
+        False,  # NitrogenXSDonor
+        False,  # NitrogenXSDonorAcceptor
+        False,  # NitrogenXSAcceptor
+        False,  # Oxygen
+        False,  # OxygenXSDonor
+        False,  # OxygenXSDonorAcceptor
+        False,  # OxygenXSAcceptor
+        False,  # Sulfur
+        False,  # SulfurAcceptor
+        False,  # Phosphorus
+        True,   # Fluorine
+        True,   # Chlorine
+        True,   # Bromine
+        True,   # Iodine
+        False,  # Magnesium
+        False,  # Manganese
+        False,  # Zinc
+        False,  # Calcium
+        False,  # Iron
+        False,  # GenericMetal
+        True,   # Boron
+    ],
+    dtype=bool,
+)
+
+SMINA_XS_DONOR = np.array(
+    [
+        False,  # AliphaticCarbonXSHydrophobe
+        False,  # AliphaticCarbonXSNonHydrophobe
+        False,  # AromaticCarbonXSHydrophobe
+        False,  # AromaticCarbonXSNonHydrophobe
+        False,  # Nitrogen
+        True,   # NitrogenXSDonor
+        True,   # NitrogenXSDonorAcceptor
+        False,  # NitrogenXSAcceptor
+        False,  # Oxygen
+        True,   # OxygenXSDonor
+        True,   # OxygenXSDonorAcceptor
+        False,  # OxygenXSAcceptor
+        False,  # Sulfur
+        False,  # SulfurAcceptor
+        False,  # Phosphorus
+        False,  # Fluorine
+        False,  # Chlorine
+        False,  # Bromine
+        False,  # Iodine
+        True,   # Magnesium
+        True,   # Manganese
+        True,   # Zinc
+        True,   # Calcium
+        True,   # Iron
+        True,   # GenericMetal
+        False,  # Boron
+    ],
+    dtype=bool,
+)
+
+SMINA_XS_ACCEPTOR = np.array(
+    [
+        False,  # AliphaticCarbonXSHydrophobe
+        False,  # AliphaticCarbonXSNonHydrophobe
+        False,  # AromaticCarbonXSHydrophobe
+        False,  # AromaticCarbonXSNonHydrophobe
+        False,  # Nitrogen
+        False,  # NitrogenXSDonor
+        True,   # NitrogenXSDonorAcceptor
+        True,   # NitrogenXSAcceptor
+        False,  # Oxygen
+        False,  # OxygenXSDonor
+        True,   # OxygenXSDonorAcceptor
+        True,   # OxygenXSAcceptor
+        False,  # Sulfur
+        False,  # SulfurAcceptor
+        False,  # Phosphorus
+        False,  # Fluorine
+        False,  # Chlorine
+        False,  # Bromine
+        False,  # Iodine
+        False,  # Magnesium
+        False,  # Manganese
+        False,  # Zinc
+        False,  # Calcium
+        False,  # Iron
+        False,  # GenericMetal
+        False,  # Boron
+    ],
+    dtype=bool,
+)
+
+SMINA_AD_HETEROATOM = np.array(
+    [
+        False,  # AliphaticCarbonXSHydrophobe
+        False,  # AliphaticCarbonXSNonHydrophobe
+        False,  # AromaticCarbonXSHydrophobe
+        False,  # AromaticCarbonXSNonHydrophobe
+        True,   # Nitrogen
+        True,   # NitrogenXSDonor
+        True,   # NitrogenXSDonorAcceptor
+        True,   # NitrogenXSAcceptor
+        True,   # Oxygen
+        True,   # OxygenXSDonor
+        True,   # OxygenXSDonorAcceptor
+        True,   # OxygenXSAcceptor
+        True,   # Sulfur
+        True,   # SulfurAcceptor
+        True,   # Phosphorus
+        True,   # Fluorine
+        True,   # Chlorine
+        True,   # Bromine
+        True,   # Iodine
+        True,   # Magnesium
+        True,   # Manganese
+        True,   # Zinc
+        True,   # Calcium
+        True,   # Iron
+        True,   # GenericMetal
+        False,  # Boron
+    ],
+    dtype=bool,
+)
+
+
+def smina_is_hydrophobic(smina_type: int) -> bool:
+    """Return True if ``smina_type`` is hydrophobic under SMINA's default taxonomy."""
+    return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_HYDROPHOBE[smina_type])
+
+
+def smina_is_donor(smina_type: int) -> bool:
+    """Return True if ``smina_type`` is a heavy-atom H-bond donor under SMINA's taxonomy."""
+    return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_DONOR[smina_type])
+
+
+def smina_is_acceptor(smina_type: int) -> bool:
+    """Return True if ``smina_type`` is a heavy-atom H-bond acceptor under SMINA's taxonomy."""
+    return 0 <= smina_type < SMINA_TYPE_SIZE and bool(SMINA_XS_ACCEPTOR[smina_type])
+
+
+def smina_h_bond_possible(t1: int, t2: int) -> bool:
+    """Return True if heavy-atom SMINA types ``(t1, t2)`` form a donor-acceptor H-bond pair."""
+    return (smina_is_donor(t1) and smina_is_acceptor(t2)) or (
+        smina_is_donor(t2) and smina_is_acceptor(t1)
+    )
+
+
+@dataclass(frozen=True)
+class AtomTaxonomy:
+    """Atom-type physical property table for a scoring taxonomy (``"xs19"`` or ``"smina"``)."""
+
+    name: str
+    num_types: int
+    type_names: tuple[str, ...]
+    vdw_radii: np.ndarray
+    is_hydrophobic: np.ndarray
+    is_donor: np.ndarray
+    is_acceptor: np.ndarray
+    ad_radius: np.ndarray | None = None
+    ad_depth: np.ndarray | None = None
+    ad_solvation: np.ndarray | None = None
+    ad_volume: np.ndarray | None = None
+    covalent_radius: np.ndarray | None = None
+    ad_heteroatom: np.ndarray | None = None
+
+    def h_bond_possible(self, t1: int, t2: int) -> bool:
+        """Return True if atom types ``(t1, t2)`` form an H-bond donor-acceptor pair."""
+        return bool(
+            (self.is_donor[t1] and self.is_acceptor[t2])
+            or (self.is_donor[t2] and self.is_acceptor[t1])
+        )
+
+
+XS19_TAXONOMY = AtomTaxonomy(
+    name="xs19",
+    num_types=XS_TYPE_SIZE,
+    type_names=XS_TYPE_NAMES,
+    vdw_radii=XS_VDW_RADII,
+    is_hydrophobic=np.array([xs_is_hydrophobic(t) for t in range(XS_TYPE_SIZE)], dtype=bool),
+    is_donor=np.array([xs_is_donor(t) for t in range(XS_TYPE_SIZE)], dtype=bool),
+    is_acceptor=np.array([xs_is_acceptor(t) for t in range(XS_TYPE_SIZE)], dtype=bool),
+)
+
+XS19_VINARDO_TAXONOMY = AtomTaxonomy(
+    name="xs19_vinardo",
+    num_types=XS_TYPE_SIZE,
+    type_names=XS_TYPE_NAMES,
+    vdw_radii=XS_VINARDO_VDW_RADII,
+    is_hydrophobic=XS19_TAXONOMY.is_hydrophobic,
+    is_donor=XS19_TAXONOMY.is_donor,
+    is_acceptor=XS19_TAXONOMY.is_acceptor,
+)
+
+SMINA_TAXONOMY = AtomTaxonomy(
+    name="smina",
+    num_types=SMINA_TYPE_SIZE,
+    type_names=SMINA_TYPE_NAMES,
+    vdw_radii=SMINA_XS_RADIUS,
+    is_hydrophobic=SMINA_XS_HYDROPHOBE,
+    is_donor=SMINA_XS_DONOR,
+    is_acceptor=SMINA_XS_ACCEPTOR,
+    ad_radius=SMINA_AD_RADIUS,
+    ad_depth=SMINA_AD_DEPTH,
+    ad_solvation=SMINA_AD_SOLVATION,
+    ad_volume=SMINA_AD_VOLUME,
+    covalent_radius=SMINA_COVALENT_RADIUS,
+    ad_heteroatom=SMINA_AD_HETEROATOM,
+)
+
+ATOM_TAXONOMIES: dict[str, AtomTaxonomy] = {
+    "xs19": XS19_TAXONOMY,
+    "smina": SMINA_TAXONOMY,
+}
+
+
+def get_atom_taxonomy(name: str) -> AtomTaxonomy:
+    """Look up an ``AtomTaxonomy`` by canonical name (``"xs19"`` or ``"smina"``)."""
+    key = name.strip().lower()
+    if key not in ATOM_TAXONOMIES:
+        raise ValueError(
+            f"Unsupported atom taxonomy {name!r}; expected one of {sorted(ATOM_TAXONOMIES)}."
+        )
+    return ATOM_TAXONOMIES[key]
+
+
+def assign_smina_types(
+    ad_types: np.ndarray,
+    non_ad_metals: np.ndarray,
+    adjacency: list[list[int]],
+    ad_labels: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Assign unified SMINA heavy-atom types from AD4 types + covalent neighbors.
+
+    Clean-room implementation of the SMINA/GNINA typing rules (Koes et al., JCIM 2013):
+    - ``H``, ``HD``, ``W``, ``G0..G3``, and unsupported ``At`` -> ``SMINA_TYPE_IGNORE`` (-1)
+    - ``C`` / ``CG0..CG3`` -> ``AliphaticCarbonXSNonHydrophobe`` if bonded to a heteroatom,
+      else ``AliphaticCarbonXSHydrophobe``
+    - ``A`` -> ``AromaticCarbonXSNonHydrophobe`` if bonded to a heteroatom,
+      else ``AromaticCarbonXSHydrophobe``
+    - ``N`` -> ``NitrogenXSDonor`` if bonded to ``HD``, else ``Nitrogen``
+    - ``NA`` -> ``NitrogenXSDonorAcceptor`` if bonded to ``HD``, else ``NitrogenXSAcceptor``
+    - ``O`` -> ``OxygenXSDonor`` if bonded to ``HD``, else ``Oxygen``
+    - ``OA`` -> ``OxygenXSDonorAcceptor`` if bonded to ``HD``, else ``OxygenXSAcceptor``
+    - ``S`` (including ``Se`` equivalence) -> ``Sulfur``; ``SA`` -> ``SulfurAcceptor``
+    - ``P``, ``F``, ``Cl``, ``Br``, ``I`` -> element-specific SMINA types
+    - ``Mg``, ``Mn``, ``Zn``, ``Ca``, ``Fe`` -> element-specific metal types
+    - ``Si`` and non-AD metals -> ``GenericMetal``
+    - ``B`` (when ``ad_labels`` is supplied) -> ``Boron`` (non-heteroatom)
+    """
+    n = len(ad_types)
+    if ad_labels is not None and len(ad_labels) != n:
+        raise ValueError(f"ad_labels length ({len(ad_labels)}) must match ad_types ({n}).")
+
+    # Pass 1: assign base SMINA heavy-atom type for every atom (before neighbor adjustment)
+    base = np.full(n, SMINA_TYPE_IGNORE, dtype=np.int32)
+    for i in range(n):
+        if non_ad_metals[i]:
+            base[i] = SMINA_TYPE_GenericMetal
+            continue
+
+        if ad_labels is not None and ad_labels[i].strip().upper() == "B":
+            base[i] = SMINA_TYPE_Boron
+            continue
+
+        ad = int(ad_types[i])
+        if ad in (
+            AD_TYPE_H,
+            AD_TYPE_HD,
+            AD_TYPE_W,
+            AD_TYPE_G0,
+            AD_TYPE_G1,
+            AD_TYPE_G2,
+            AD_TYPE_G3,
+            AD_TYPE_At,
+        ):
+            base[i] = SMINA_TYPE_IGNORE
+        elif ad in (AD_TYPE_C, AD_TYPE_CG0, AD_TYPE_CG1, AD_TYPE_CG2, AD_TYPE_CG3):
+            base[i] = SMINA_TYPE_AliphaticCarbonXSHydrophobe
+        elif ad == AD_TYPE_A:
+            base[i] = SMINA_TYPE_AromaticCarbonXSHydrophobe
+        elif ad == AD_TYPE_N:
+            base[i] = SMINA_TYPE_Nitrogen
+        elif ad == AD_TYPE_NA:
+            base[i] = SMINA_TYPE_NitrogenXSAcceptor
+        elif ad == AD_TYPE_O:
+            base[i] = SMINA_TYPE_Oxygen
+        elif ad == AD_TYPE_OA:
+            base[i] = SMINA_TYPE_OxygenXSAcceptor
+        elif ad == AD_TYPE_S:
+            base[i] = SMINA_TYPE_Sulfur
+        elif ad == AD_TYPE_SA:
+            base[i] = SMINA_TYPE_SulfurAcceptor
+        elif ad == AD_TYPE_P:
+            base[i] = SMINA_TYPE_Phosphorus
+        elif ad == AD_TYPE_F:
+            base[i] = SMINA_TYPE_Fluorine
+        elif ad == AD_TYPE_Cl:
+            base[i] = SMINA_TYPE_Chlorine
+        elif ad == AD_TYPE_Br:
+            base[i] = SMINA_TYPE_Bromine
+        elif ad == AD_TYPE_I:
+            base[i] = SMINA_TYPE_Iodine
+        elif ad == AD_TYPE_Mg:
+            base[i] = SMINA_TYPE_Magnesium
+        elif ad == AD_TYPE_Mn:
+            base[i] = SMINA_TYPE_Manganese
+        elif ad == AD_TYPE_Zn:
+            base[i] = SMINA_TYPE_Zinc
+        elif ad == AD_TYPE_Ca:
+            base[i] = SMINA_TYPE_Calcium
+        elif ad == AD_TYPE_Fe:
+            base[i] = SMINA_TYPE_Iron
+        elif ad == AD_TYPE_Si:
+            base[i] = SMINA_TYPE_GenericMetal
+        else:
+            base[i] = SMINA_TYPE_IGNORE
+
+    # Pass 2: adjust C/A hydrophobicity (heteroatom neighbor) and N/NA/O/OA donor state (HD neighbor)
+    smina = base.copy()
+    for i in range(n):
+        t = int(base[i])
+        if t < 0:
+            continue
+        nbrs = adjacency[i]
+        if t == SMINA_TYPE_AliphaticCarbonXSHydrophobe:
+            has_hetero = any(
+                int(base[j]) >= 0 and bool(SMINA_AD_HETEROATOM[int(base[j])]) for j in nbrs
+            )
+            smina[i] = (
+                SMINA_TYPE_AliphaticCarbonXSNonHydrophobe
+                if has_hetero
+                else SMINA_TYPE_AliphaticCarbonXSHydrophobe
+            )
+        elif t == SMINA_TYPE_AromaticCarbonXSHydrophobe:
+            has_hetero = any(
+                int(base[j]) >= 0 and bool(SMINA_AD_HETEROATOM[int(base[j])]) for j in nbrs
+            )
+            smina[i] = (
+                SMINA_TYPE_AromaticCarbonXSNonHydrophobe
+                if has_hetero
+                else SMINA_TYPE_AromaticCarbonXSHydrophobe
+            )
+        elif t == SMINA_TYPE_Nitrogen:
+            has_hd = any(int(ad_types[j]) == AD_TYPE_HD for j in nbrs)
+            smina[i] = SMINA_TYPE_NitrogenXSDonor if has_hd else SMINA_TYPE_Nitrogen
+        elif t == SMINA_TYPE_NitrogenXSAcceptor:
+            has_hd = any(int(ad_types[j]) == AD_TYPE_HD for j in nbrs)
+            smina[i] = (
+                SMINA_TYPE_NitrogenXSDonorAcceptor if has_hd else SMINA_TYPE_NitrogenXSAcceptor
+            )
+        elif t == SMINA_TYPE_Oxygen:
+            has_hd = any(int(ad_types[j]) == AD_TYPE_HD for j in nbrs)
+            smina[i] = SMINA_TYPE_OxygenXSDonor if has_hd else SMINA_TYPE_Oxygen
+        elif t == SMINA_TYPE_OxygenXSAcceptor:
+            has_hd = any(int(ad_types[j]) == AD_TYPE_HD for j in nbrs)
+            smina[i] = (
+                SMINA_TYPE_OxygenXSDonorAcceptor if has_hd else SMINA_TYPE_OxygenXSAcceptor
+            )
+
+    return smina

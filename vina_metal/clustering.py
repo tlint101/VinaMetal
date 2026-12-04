@@ -5,11 +5,9 @@ Matches AutoDock Vina's ``output_container``, ``rmsd_upper_bound``, and
 """
 
 from __future__ import annotations
-
-from dataclasses import dataclass
-
 import numpy as np
-
+from collections.abc import Callable
+from dataclasses import dataclass
 from vina_metal.scoring import conf_independent
 
 
@@ -70,14 +68,16 @@ def cluster_and_rank_poses(
     num_modes: int = 9,
     energy_range: float = 3.0,
     min_rmsd: float = 1.0,
+    conf_indep_fn: Callable[[float], float] | None = None,
 ) -> list[DockedPose]:
     """Deduplicate, re-reference intra energy, rank, and compute RMSD bounds.
 
-    Matches AutoDock Vina 1.2's post-search pose selection:
+    Matches AutoDock Vina 1.2 & SMINA post-search pose selection:
     1. Sort candidates by total raw energy ``e_inter + e_intra``.
     2. Greedily keep poses separated by at least ``min_rmsd`` (heavy-atom RMSD lower bound).
     3. Re-reference intramolecular energy relative to the top pose's ``e_intra``:
-       ``affinity = conf_independent(e_inter + e_intra - best_intra, num_movable_torsions)``.
+       ``raw_score = e_inter + e_intra - best_intra``, then evaluate ``conf_indep_fn(raw_score)``
+       (or legacy ``conf_independent(raw_score, num_movable_torsions, rot_weight)`` when ``None``).
     4. Filter to ``affinity <= best_affinity + energy_range`` and top ``num_modes``.
     5. Compute ``rmsd_lb`` and ``rmsd_ub`` relative to mode 1.
     """
@@ -115,7 +115,11 @@ def cluster_and_rank_poses(
             continue
 
         raw_score = cand.e_inter + cand.e_intra - best_intra
-        aff = conf_independent(raw_score, num_movable_torsions, rot_weight)
+        aff = (
+            float(conf_indep_fn(raw_score))
+            if conf_indep_fn is not None
+            else conf_independent(raw_score, num_movable_torsions, rot_weight)
+        )
         if selected and (aff - selected[0].affinity) > energy_range:
             break
 

@@ -1,19 +1,21 @@
 """PDBQT parser, torsion-tree flattener, intramolecular pair builder, and pose writer.
 
 Matches AutoDock Vina's PDBQT parsing, rotatable-bond kinematics, 1-2/1-3/1-4
-intramolecular pair exclusion, and multi-model output formatting.
+intramolecular pair exclusion, and multi-model output formatting (Trott & Olson,
+J. Comput. Chem. 2010), plus SMINA partial-charge parsing (1-indexed columns 69..76)
+and unified heavy-atom typing (Koes et al., JCIM 2013; Huey et al., JCC 2007).
 """
 
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-
 import numpy as np
-
 from vina_metal.atom_types import (
+    SMINA_TYPE_SIZE,
     XS_TYPE_SIZE,
+    assign_smina_types,
     assign_xs_types,
     detect_covalent_bonds,
     parse_ad_type,
@@ -32,16 +34,57 @@ class PDBQTAtomRecord:
     ad_label: str
     ad_type: int
     is_non_ad_metal: bool
+    charge: float = 0.0
 
 
 @dataclass
 class ReceptorModel:
     """Rigid receptor parsed from PDBQT, ready for Metal grid generation."""
 
-    coords: np.ndarray  # (N_heavy, 3) float32
-    xs_types: np.ndarray  # (N_heavy,) int32
+    coords: np.ndarray  # (N_xs_heavy, 3) float32
+    xs_types: np.ndarray  # (N_xs_heavy,) int32
     all_coords: np.ndarray  # (N_all, 3) float64
     all_xs_types: np.ndarray  # (N_all,) int32
+    charges: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.float32)
+    )  # (N_xs_heavy,) float32
+    all_charges: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.float64)
+    )  # (N_all,) float64
+    all_smina_types: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int32)
+    )  # (N_all,) int32
+
+    def heavy_atoms_for(self, taxonomy: str = "xs19") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(coords_f32, types_i32, charges_f32)`` sliced by the active taxonomy's mask.
+
+        Slicing from ``all_coords``/``all_charges`` using the active taxonomy's ``types >= 0``
+        mask prevents misalignment for elements whose inclusion differs between ``xs19`` and
+        ``smina`` (such as ``At`` or ``B``).
+        """
+        tax = taxonomy.strip().lower()
+        if tax == "xs19":
+            types_all = self.all_xs_types
+        elif tax == "smina":
+            types_all = self.all_smina_types
+        else:
+            raise ValueError(
+                f"Unsupported atom taxonomy {taxonomy!r}; expected 'xs19' or 'smina'."
+            )
+        if len(types_all) == 0 and len(self.all_coords) > 0:
+            raise ValueError(
+                f"ReceptorModel does not contain atom types for taxonomy {taxonomy!r}."
+            )
+        mask = types_all >= 0
+        coords_f32 = np.ascontiguousarray(self.all_coords[mask], dtype=np.float32)
+        types_i32 = np.ascontiguousarray(types_all[mask], dtype=np.int32)
+        if len(self.all_charges) == len(self.all_coords):
+            charges_f32 = np.ascontiguousarray(self.all_charges[mask], dtype=np.float32)
+        elif tax == "xs19" and len(self.charges) == len(types_i32):
+            charges_f32 = np.ascontiguousarray(self.charges, dtype=np.float32)
+        else:
+            charges_f32 = np.zeros(len(types_i32), dtype=np.float32)
+        return coords_f32, types_i32, charges_f32
 
 
 @dataclass
@@ -72,10 +115,21 @@ class LigandModel:
     xs_types: np.ndarray  # (N_atoms,) int32 (-1 for H/ignored)
     heavy_mask: np.ndarray  # (N_atoms,) bool
     nodes: list[FlatTorsionNode]
-    intra_pairs: np.ndarray  # (N_intra, 3) int32: [atom_i, atom_j, pair_type_idx]
+    intra_pairs: np.ndarray  # (N_intra, 3) int32: [atom_i, atom_j, pair_type_idx] (xs19)
     num_torsions: int  # total BRANCH count (degrees of freedom)
-    num_movable_torsions: float  # exact Vina weighted active rotatable bonds (1.0 heavy, 0.5 terminal H-only)
+    num_movable_torsions: float  # exact Vina/SMINA weighted active rotatable bonds (1.0 heavy, 0.5 terminal H-only)
     root_origin_init: np.ndarray  # (3,) float32 — initial root center
+    charges: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.float32)
+    )  # (N_atoms,) float32
+    smina_types: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int32)
+    )  # (N_atoms,) int32 (-1 for H/ignored)
+    intra_atom_pairs: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 2), dtype=np.int32)
+    )  # (N_intra_union, 2) int32: [atom_i, atom_j]
+    num_heavy_torsions: int = 0
+    num_heavy_atoms: int = 0
 
     @property
     def num_atoms(self) -> int:
@@ -89,6 +143,62 @@ class LigandModel:
     def active_xs_types(self) -> list[int]:
         return sorted({int(t) for t in self.xs_types if t >= 0})
 
+    @property
+    def active_smina_types(self) -> list[int]:
+        return sorted({int(t) for t in self.smina_types if t >= 0})
+
+    def intra_pairs_for(self, taxonomy: str = "xs19") -> np.ndarray:
+        """Return ``(N_intra, 3) int32`` ``[atom_i, atom_j, pair_type_idx]`` for ``taxonomy``."""
+        tax = taxonomy.strip().lower()
+        if tax == "xs19":
+            return self.intra_pairs
+        if tax != "smina":
+            raise ValueError(
+                f"Unsupported atom taxonomy {taxonomy!r}; expected 'xs19' or 'smina'."
+            )
+        if len(self.smina_types) == 0 and self.num_atoms > 0:
+            raise ValueError("LigandModel does not contain populated smina_types.")
+        if len(self.intra_atom_pairs) == 0:
+            return np.zeros((0, 3), dtype=np.int32)
+
+        pairs: list[tuple[int, int, int]] = []
+        for ai_raw, aj_raw in self.intra_atom_pairs:
+            ai = int(ai_raw)
+            aj = int(aj_raw)
+            ti = int(self.smina_types[ai])
+            tj = int(self.smina_types[aj])
+            if ti >= 0 and tj >= 0:
+                pair_idx = triangular_pair_index(ti, tj, SMINA_TYPE_SIZE)
+                pairs.append((ai, aj, pair_idx))
+        return np.array(pairs, dtype=np.int32) if pairs else np.zeros((0, 3), dtype=np.int32)
+
+
+def _parse_charge_from_atom_line(line: str) -> float:
+    """Parse PDBQT partial charge from 1-indexed columns 69..76 (``line[68:76]``).
+
+    Matches upstream SMINA/AutoDock ``parse_pdbqt.cpp`` (8-character field), with a safe
+    whitespace-token fallback for non-fixed-width lines and ``0.0`` default for uncharged
+    or truncated PDBQT lines (never mistaking occupancy/B-factor for charge).
+    """
+    if len(line) >= 76:
+        raw = line[68:76].strip()
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                pass
+        elif len(line) >= 78 and line[77:].strip():
+            # Fixed-width PDBQT line with explicitly blank charge columns 69..76
+            return 0.0
+
+    tail = line[54:].split() if len(line) > 54 else []
+    if len(tail) >= 4:
+        try:
+            return float(tail[-2])
+        except ValueError:
+            return 0.0
+    return 0.0
+
 
 def _parse_atom_line(line: str) -> PDBQTAtomRecord:
     serial = int(line[6:11].strip())
@@ -96,6 +206,7 @@ def _parse_atom_line(line: str) -> PDBQTAtomRecord:
     x = float(line[30:38].strip())
     y = float(line[38:46].strip())
     z = float(line[46:54].strip())
+    charge = _parse_charge_from_atom_line(line)
 
     # Standard PDBQT places AD4 type starting at col 77 (2 chars normally, 3 chars for CG0..CG3)
     ad_str = line[77:].strip() if len(line) >= 78 else ""
@@ -112,11 +223,12 @@ def _parse_atom_line(line: str) -> PDBQTAtomRecord:
         ad_label=ad_str,
         ad_type=ad_type,
         is_non_ad_metal=is_non_ad_metal,
+        charge=charge,
     )
 
 
 def parse_receptor_pdbqt(source: str | Path, is_string: bool = False) -> ReceptorModel:
-    """Parse a rigid receptor PDBQT file or string and assign Vina XS atom types."""
+    """Parse a rigid receptor PDBQT file or string and assign Vina XS & SMINA atom types."""
     text = str(source) if is_string else Path(source).read_text(encoding="utf-8", errors="replace")
     records: list[PDBQTAtomRecord] = []
     for line in text.splitlines():
@@ -129,9 +241,12 @@ def parse_receptor_pdbqt(source: str | Path, is_string: bool = False) -> Recepto
     coords = np.array([r.coord for r in records], dtype=np.float64)
     ad_types = np.array([r.ad_type for r in records], dtype=np.int32)
     non_ad_metals = np.array([r.is_non_ad_metal for r in records], dtype=bool)
+    all_charges = np.array([r.charge for r in records], dtype=np.float64)
+    ad_labels = [r.ad_label for r in records]
 
     adj = detect_covalent_bonds(coords, ad_types, non_ad_metals)
     xs_types = assign_xs_types(ad_types, non_ad_metals, adj)
+    smina_types = assign_smina_types(ad_types, non_ad_metals, adj, ad_labels=ad_labels)
 
     heavy = xs_types >= 0
     return ReceptorModel(
@@ -139,6 +254,9 @@ def parse_receptor_pdbqt(source: str | Path, is_string: bool = False) -> Recepto
         xs_types=xs_types[heavy].astype(np.int32, copy=True),
         all_coords=coords,
         all_xs_types=xs_types,
+        charges=all_charges[heavy].astype(np.float32, copy=True),
+        all_charges=all_charges,
+        all_smina_types=smina_types,
     )
 
 
@@ -240,6 +358,8 @@ def parse_ligand_pdbqt(
     non_ad_metals = np.array(
         [raw_records[ri].is_non_ad_metal for ri in reordered_raw_indices], dtype=bool
     )
+    charges = np.array([raw_records[ri].charge for ri in reordered_raw_indices], dtype=np.float32)
+    ad_labels = [raw_records[ri].ad_label for ri in reordered_raw_indices]
     atom_line_indices = [raw_line_indices[ri] for ri in reordered_raw_indices]
 
     # Explicit branch bonds ensure covalent connectivity across every BRANCH i j
@@ -250,6 +370,7 @@ def parse_ligand_pdbqt(
 
     adj = detect_covalent_bonds(coords, ad_types, non_ad_metals, extra_bonds=extra_bonds)
     xs_types = assign_xs_types(ad_types, non_ad_metals, adj)
+    smina_types = assign_smina_types(ad_types, non_ad_metals, adj, ad_labels=ad_labels)
     heavy_mask = xs_types >= 0
 
     # Root origin: geometric center of root heavy atoms (or all heavy atoms if root is empty)
@@ -344,10 +465,15 @@ def parse_ligand_pdbqt(
 
     total_heavy_atoms = subtree_heavy[0]
     num_movable_torsions = 0.0
+    num_heavy_torsions = 0
     for n_idx in range(1, len(flat_nodes)):
         heavy_child = subtree_heavy[n_idx]
         heavy_parent = total_heavy_atoms - heavy_child
-        num_movable_torsions += 1.0 if (heavy_child >= 2 and heavy_parent >= 2) else 0.5
+        if heavy_child >= 2 and heavy_parent >= 2:
+            num_movable_torsions += 1.0
+            num_heavy_torsions += 1
+        else:
+            num_movable_torsions += 0.5
 
     # Build intramolecular interacting heavy-atom pairs:
     # Include (i, j) with i < j iff:
@@ -397,22 +523,30 @@ def parse_ligand_pdbqt(
                 return True
         return False
 
+    intra_atom_list: list[tuple[int, int]] = []
     intra_list: list[tuple[int, int, int]] = []
-    heavy_indices = [i for i in range(n_atoms) if heavy_mask[i]]
-    for idx_a in range(len(heavy_indices)):
-        ai = heavy_indices[idx_a]
+    active_indices = [i for i in range(n_atoms) if xs_types[i] >= 0 or smina_types[i] >= 0]
+    for idx_a in range(len(active_indices)):
+        ai = active_indices[idx_a]
         ti = int(xs_types[ai])
         ex_i = excluded_14[ai]
-        for idx_b in range(idx_a + 1, len(heavy_indices)):
-            aj = heavy_indices[idx_b]
+        for idx_b in range(idx_a + 1, len(active_indices)):
+            aj = active_indices[idx_b]
             if aj in ex_i:
                 continue
             if not _atoms_can_move_relative(ai, aj):
                 continue
+            intra_atom_list.append((ai, aj))
             tj = int(xs_types[aj])
-            pair_idx = triangular_pair_index(ti, tj, XS_TYPE_SIZE)
-            intra_list.append((ai, aj, pair_idx))
+            if ti >= 0 and tj >= 0:
+                pair_idx = triangular_pair_index(ti, tj, XS_TYPE_SIZE)
+                intra_list.append((ai, aj, pair_idx))
 
+    intra_atom_pairs = (
+        np.array(intra_atom_list, dtype=np.int32)
+        if intra_atom_list
+        else np.zeros((0, 2), dtype=np.int32)
+    )
     intra_pairs = (
         np.array(intra_list, dtype=np.int32)
         if intra_list
@@ -433,6 +567,11 @@ def parse_ligand_pdbqt(
         num_torsions=num_torsions,
         num_movable_torsions=num_movable_torsions,
         root_origin_init=root_origin.astype(np.float32),
+        charges=charges,
+        smina_types=smina_types,
+        intra_atom_pairs=intra_atom_pairs,
+        num_heavy_torsions=num_heavy_torsions,
+        num_heavy_atoms=int(total_heavy_atoms),
     )
 
 

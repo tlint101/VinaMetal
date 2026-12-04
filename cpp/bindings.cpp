@@ -1,9 +1,11 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -47,11 +49,19 @@ std::vector<LigandDescriptor> pack_descriptors(
 
 std::vector<LigandAtom> pack_ligand_atoms(
     const F32_2D& rel_coords,  // (N_atoms, 3)
-    const I32_2D& atom_meta    // (N_atoms, 3): node_idx, grid_type_idx, xs_type
+    const I32_2D& atom_meta,   // (N_atoms, 3): node_idx, grid_type_idx, xs_type
+    const std::optional<F32_1D>& atom_charges = std::nullopt
 ) {
     size_t n = rel_coords.shape(0);
     if (rel_coords.shape(1) != 3 || atom_meta.shape(0) != n || atom_meta.shape(1) != 3) {
         throw std::invalid_argument("rel_coords must be (N, 3) and atom_meta must be (N, 3).");
+    }
+    const float* ch = nullptr;
+    if (atom_charges.has_value() && atom_charges->shape(0) > 0) {
+        if (atom_charges->shape(0) != n) {
+            throw std::invalid_argument("atom_charges length must match rel_coords rows.");
+        }
+        ch = atom_charges->data();
     }
     std::vector<LigandAtom> out(n);
     const float* rc = rel_coords.data();
@@ -64,7 +74,7 @@ std::vector<LigandAtom> pack_ligand_atoms(
         out[i].grid_type_idx = am[i * 3 + 1];
         out[i].xs_type = am[i * 3 + 2];
         out[i].flags = 0u;
-        out[i].pad0 = 0u;
+        out[i].charge = ch ? ch[i] : 0.0f;
     }
     return out;
 }
@@ -135,6 +145,7 @@ NB_MODULE(_metal_core, m) {
              nb::arg("msl_source"), nb::arg("kernel_names"))
         .def("has_affinity_grids", &MetalContext::has_affinity_grids)
         .def("affinity_grid_floats", &MetalContext::affinity_grid_floats)
+        .def("active_charge_variant", &MetalContext::active_charge_variant)
         .def(
             "smoke_scale_add",
             [](MetalContext& self, F32_1D arr, float scale, float bias) {
@@ -162,7 +173,18 @@ NB_MODULE(_metal_core, m) {
                I32_1D cell_offsets,
                I32_1D cell_atom_indices,
                F32_1D precalc_smooth,
-               F32_1D out_grids) {
+               F32_1D out_grids,
+               std::optional<F32_1D> rec_charges,
+               std::optional<F32_1D> atom_volumes,
+               float solv_weight_q,
+               float solv_inv_4sigma2,
+               float solv_cutoff_sq,
+               uint32_t elec_order,
+               float elec_weight,
+               float elec_cap,
+               float elec_cutoff_sq,
+               uint32_t intra_has_charge,
+               uint32_t charge_flags) {
                 size_t n_rec = rec_coords.shape(0);
                 if (rec_coords.shape(1) != 3 || rec_xs_types.shape(0) != n_rec) {
                     throw std::invalid_argument("rec_coords must be (N, 3) matching rec_xs_types.");
@@ -181,6 +203,7 @@ NB_MODULE(_metal_core, m) {
                 auto [dx, dy, dz] = dims;
                 int32_t total_pts = dx * dy * dz;
                 int32_t n_active = static_cast<int32_t>(active_xs_types.shape(0));
+                int32_t extra_channels = ((charge_flags & 1u) ? 1 : 0) + ((charge_flags & 2u) ? 1 : 0);
 
                 GridParams gp{};
                 gp.origin_x = ox;
@@ -198,6 +221,7 @@ NB_MODULE(_metal_core, m) {
                 gp.slope = slope;
                 gp.cutoff_sq = cutoff_sq;
                 gp.total_grid_points = total_pts;
+                gp.extra_grid_channels = extra_channels;
 
                 auto [cox, coy, coz] = cell_origin;
                 auto [cdx, cdy, cdz] = cell_dims;
@@ -217,8 +241,38 @@ NB_MODULE(_metal_core, m) {
                 pp.factor = factor;
                 pp.cutoff_sq = cutoff_sq;
 
-                size_t expected_out = static_cast<size_t>(n_active) * static_cast<size_t>(total_pts);
-                float* out_ptr = (out_grids.shape(0) == expected_out) ? out_grids.data() : nullptr;
+                ChargeScoringParams csp{};
+                csp.solv_weight_q = solv_weight_q;
+                csp.solv_inv_4sigma2 = solv_inv_4sigma2;
+                csp.solv_cutoff_sq = solv_cutoff_sq;
+                csp.elec_order = elec_order;
+                csp.elec_weight = elec_weight;
+                csp.elec_cap = elec_cap;
+                csp.elec_cutoff_sq = elec_cutoff_sq;
+                csp.intra_has_charge = intra_has_charge;
+                csp.flags = charge_flags;
+
+                const size_t type_out = static_cast<size_t>(n_active) * static_cast<size_t>(total_pts);
+                const size_t full_out =
+                    static_cast<size_t>(n_active + extra_channels) * static_cast<size_t>(total_pts);
+                float* out_ptr = nullptr;
+                size_t out_copy_floats = 0;
+                if (out_grids.shape(0) == type_out || out_grids.shape(0) == full_out) {
+                    out_ptr = out_grids.data();
+                    out_copy_floats = out_grids.shape(0);
+                } else if (out_grids.shape(0) != 0) {
+                    throw std::invalid_argument(
+                        "out_grids length must be 0, num_active_types*total_pts, or "
+                        "(num_active_types+extra_channels)*total_pts."
+                    );
+                }
+
+                const float* rec_q_ptr =
+                    (rec_charges.has_value() && rec_charges->shape(0) > 0) ? rec_charges->data() : nullptr;
+                const size_t rec_q_len = rec_charges.has_value() ? rec_charges->shape(0) : 0;
+                const float* vol_ptr =
+                    (atom_volumes.has_value() && atom_volumes->shape(0) > 0) ? atom_volumes->data() : nullptr;
+                const size_t vol_len = atom_volumes.has_value() ? atom_volumes->shape(0) : 0;
 
                 self.build_affinity_grids(
                     gp, cp, pp,
@@ -227,7 +281,8 @@ NB_MODULE(_metal_core, m) {
                     cell_offsets.data(), cell_offsets.shape(0),
                     cell_atom_indices.data(), cell_atom_indices.shape(0),
                     precalc_smooth.data(), precalc_smooth.shape(0),
-                    out_ptr, expected_out
+                    out_ptr, out_copy_floats,
+                    csp, rec_q_ptr, rec_q_len, vol_ptr, vol_len
                 );
             },
             nb::arg("origin"),
@@ -247,7 +302,18 @@ NB_MODULE(_metal_core, m) {
             nb::arg("cell_offsets"),
             nb::arg("cell_atom_indices"),
             nb::arg("precalc_smooth"),
-            nb::arg("out_grids")
+            nb::arg("out_grids"),
+            nb::arg("rec_charges") = nb::none(),
+            nb::arg("atom_volumes") = nb::none(),
+            nb::arg("solv_weight_q") = 0.0f,
+            nb::arg("solv_inv_4sigma2") = 0.0f,
+            nb::arg("solv_cutoff_sq") = 64.0f,
+            nb::arg("elec_order") = 0u,
+            nb::arg("elec_weight") = 0.0f,
+            nb::arg("elec_cap") = 100.0f,
+            nb::arg("elec_cutoff_sq") = 64.0f,
+            nb::arg("intra_has_charge") = 0u,
+            nb::arg("charge_flags") = 0u
         )
         .def(
             "score_poses",
@@ -267,9 +333,10 @@ NB_MODULE(_metal_core, m) {
                bool use_non_cache,
                F32_2D out_energies,
                F32_2D out_grads,
-               F32_3D out_coords) {
+               F32_3D out_coords,
+               std::optional<F32_1D> atom_charges) {
                 auto descs = pack_descriptors(desc_int, gyrations);
-                auto atoms = pack_ligand_atoms(rel_coords, atom_meta);
+                auto atoms = pack_ligand_atoms(rel_coords, atom_meta, atom_charges);
                 auto nodes = pack_torsion_nodes(node_geom, node_meta);
                 auto intra = pack_intra_pairs(intra_pairs);
 
@@ -303,7 +370,8 @@ NB_MODULE(_metal_core, m) {
             nb::arg("use_non_cache"),
             nb::arg("out_energies"),
             nb::arg("out_grads"),
-            nb::arg("out_coords")
+            nb::arg("out_coords"),
+            nb::arg("atom_charges") = nb::none()
         )
         .def(
             "run_docking_chunks",
@@ -330,9 +398,10 @@ NB_MODULE(_metal_core, m) {
                uint32_t max_torsions,
                uint32_t flags,
                F32_2D inout_poses,
-               F32_2D out_energies) {
+               F32_2D out_energies,
+               std::optional<F32_1D> atom_charges) {
                 auto descs = pack_descriptors(desc_int, gyrations);
-                auto atoms = pack_ligand_atoms(rel_coords, atom_meta);
+                auto atoms = pack_ligand_atoms(rel_coords, atom_meta, atom_charges);
                 auto nodes = pack_torsion_nodes(node_geom, node_meta);
                 auto intra = pack_intra_pairs(intra_pairs);
 
@@ -392,6 +461,7 @@ NB_MODULE(_metal_core, m) {
             nb::arg("max_torsions"),
             nb::arg("flags"),
             nb::arg("inout_poses"),
-            nb::arg("out_energies")
+            nb::arg("out_energies"),
+            nb::arg("atom_charges") = nb::none()
         );
 }

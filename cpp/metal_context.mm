@@ -66,16 +66,25 @@ struct MetalContext::Impl {
     id<MTLLibrary> library = nil;
     std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
 
-    // Resident receptor affinity grids, cell list (for exact non_cache), & precalc table
+    // Resident receptor affinity grids, cell list (for exact non_cache), precalc table, & charge buffers
     id<MTLBuffer> grid_buffer = nil;
     size_t grid_float_count = 0;
     GridParams grid_params{};
     id<MTLBuffer> rec_atoms_buffer = nil;
+    id<MTLBuffer> rec_charges_buffer = nil;
+    id<MTLBuffer> atom_volumes_buffer = nil;
     id<MTLBuffer> cell_offsets_buffer = nil;
     id<MTLBuffer> cell_indices_buffer = nil;
     CellListParams cell_params{};
     id<MTLBuffer> precalc_buffer = nil;
     PrecalcParams precalc_params{};
+    ChargeScoringParams charge_params{};
+    uint32_t active_charge_variant = 0u;
+
+    std::string combined_msl_source;
+    std::vector<std::string> unspecialized_kernels;
+    std::vector<std::string> specialized_kernels;
+    uint32_t compiled_variants_mask = 0u;
 
     std::string shader_dir;
     std::string cache_dir;
@@ -129,6 +138,162 @@ struct MetalContext::Impl {
         return buf;
     }
 
+    void compile_library(const std::string& msl_source) {
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+            opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
+        if (@available(macOS 14.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
+
+        NSError* err = nil;
+        NSString* src_ns = [NSString stringWithUTF8String:msl_source.c_str()];
+        id<MTLLibrary> lib = [device newLibraryWithSource:src_ns options:opts error:&err];
+        if (!lib) {
+            std::string msg = err ? [[err localizedDescription] UTF8String] : "Unknown Metal compile error";
+            throw std::runtime_error("Metal shader compilation failed: " + msg);
+        }
+        library = lib;
+        combined_msl_source = msl_source;
+    }
+
+    bool ensure_charge_variant(uint32_t variant) {
+        variant &= 3u;
+        if ((compiled_variants_mask & (1u << variant)) != 0u) {
+            return true;
+        }
+        if (!library) {
+            throw std::runtime_error("Metal shader library not compiled.");
+        }
+
+        @autoreleasepool {
+            std::string dev_name = [[device name] UTF8String];
+            std::string key_input = dev_name + "\n" + combined_msl_source + "\nV:" + std::to_string(variant);
+            if (variant == 0u) {
+                for (const auto& k : unspecialized_kernels) {
+                    key_input += "\nU:" + k;
+                }
+            }
+            for (const auto& k : specialized_kernels) {
+                key_input += "\nS:" + k;
+            }
+            std::string hash = sha256_hex(key_input);
+
+            std::error_code ec;
+            fs::create_directories(cache_dir, ec);
+            fs::path archive_path = fs::path(cache_dir) /
+                ("pipelines_" + hash.substr(0, 24) + "_c" + std::to_string(variant) + ".metallib_archive");
+            NSURL* archive_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
+
+            id<MTLBinaryArchive> archive = nil;
+            bool loaded_from_disk = false;
+            if (fs::exists(archive_path)) {
+                MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
+                desc.url = archive_url;
+                NSError* arch_err = nil;
+                archive = [device newBinaryArchiveWithDescriptor:desc error:&arch_err];
+                if (archive && !arch_err) {
+                    loaded_from_disk = true;
+                }
+            }
+            if (!archive) {
+                MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
+                desc.url = nil;
+                NSError* arch_err = nil;
+                archive = [device newBinaryArchiveWithDescriptor:desc error:&arch_err];
+            }
+
+            bool need_serialize = !loaded_from_disk;
+
+            auto build_pso = [&](id<MTLFunction> fn, const std::string& pso_key) {
+                MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
+                pdesc.computeFunction = fn;
+                if (archive) {
+                    pdesc.binaryArchives = @[archive];
+                }
+
+                NSError* pipe_err = nil;
+                id<MTLComputePipelineState> pso =
+                    [device newComputePipelineStateWithDescriptor:pdesc
+                                                          options:MTLPipelineOptionNone
+                                                       reflection:nil
+                                                            error:&pipe_err];
+                if (!pso) {
+                    std::string msg = pipe_err ? [[pipe_err localizedDescription] UTF8String] : "Unknown pipeline error";
+                    throw std::runtime_error("Failed to build Metal pipeline '" + pso_key + "': " + msg);
+                }
+                pipelines[pso_key] = pso;
+
+                if (archive && !loaded_from_disk) {
+                    NSError* add_err = nil;
+                    [archive addComputePipelineFunctionsWithDescriptor:pdesc error:&add_err];
+                }
+            };
+
+            if (variant == 0u) {
+                for (const auto& kname : unspecialized_kernels) {
+                    NSString* fn_name = [NSString stringWithUTF8String:kname.c_str()];
+                    id<MTLFunction> fn = [library newFunctionWithName:fn_name];
+                    if (!fn) {
+                        throw std::runtime_error("Metal kernel function not found in library: " + kname);
+                    }
+                    build_pso(fn, kname);
+                }
+            }
+
+            bool has_solv_q = (variant & 1u) != 0u;
+            bool has_elec = (variant & 2u) != 0u;
+            MTLFunctionConstantValues* fc = [[MTLFunctionConstantValues alloc] init];
+            [fc setConstantValue:&has_solv_q type:MTLDataTypeBool atIndex:0];
+            [fc setConstantValue:&has_elec type:MTLDataTypeBool atIndex:1];
+
+            const std::string suffix = "_c" + std::to_string(variant);
+            for (const auto& kname : specialized_kernels) {
+                NSString* fn_name = [NSString stringWithUTF8String:kname.c_str()];
+                NSError* fn_err = nil;
+                id<MTLFunction> fn = [library newFunctionWithName:fn_name constantValues:fc error:&fn_err];
+                if (!fn) {
+                    std::string msg = fn_err ? [[fn_err localizedDescription] UTF8String] : "Unknown function error";
+                    throw std::runtime_error(
+                        "Failed to specialize Metal kernel '" + kname + suffix + "': " + msg
+                    );
+                }
+                build_pso(fn, kname + suffix);
+            }
+
+            if (archive && need_serialize) {
+                NSError* ser_err = nil;
+                [archive serializeToURL:archive_url error:&ser_err];
+            }
+
+            compiled_variants_mask |= (1u << variant);
+            if (variant == 0u) {
+                archive_cache_hit = loaded_from_disk;
+            }
+            return loaded_from_disk;
+        }
+    }
+
+    bool compile_default_shaders(const std::string& msl_source,
+                                 const std::vector<std::string>& unsized_kernels,
+                                 const std::vector<std::string>& spec_kernels) {
+        @autoreleasepool {
+            compile_library(msl_source);
+            pipelines.clear();
+            compiled_variants_mask = 0u;
+            unspecialized_kernels = unsized_kernels;
+            specialized_kernels = spec_kernels;
+            return ensure_charge_variant(0u);
+        }
+    }
+
     bool compile_and_cache(const std::string& msl_source,
                            const std::vector<std::string>& kernel_names) {
         @autoreleasepool {
@@ -144,20 +309,10 @@ struct MetalContext::Impl {
             fs::path archive_path = fs::path(cache_dir) / ("pipelines_" + hash.substr(0, 24) + ".metallib_archive");
             NSURL* archive_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
 
-            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-            opts.fastMathEnabled = NO;
-            if (@available(macOS 14.0, *)) {
-                opts.languageVersion = MTLLanguageVersion3_1;
-            }
-
-            NSError* err = nil;
-            NSString* src_ns = [NSString stringWithUTF8String:msl_source.c_str()];
-            id<MTLLibrary> lib = [device newLibraryWithSource:src_ns options:opts error:&err];
-            if (!lib) {
-                std::string msg = err ? [[err localizedDescription] UTF8String] : "Unknown Metal compile error";
-                throw std::runtime_error("Metal shader compilation failed: " + msg);
-            }
-            library = lib;
+            compile_library(msl_source);
+            unspecialized_kernels = kernel_names;
+            specialized_kernels.clear();
+            compiled_variants_mask = 0u;
 
             id<MTLBinaryArchive> archive = nil;
             bool loaded_from_disk = false;
@@ -228,12 +383,13 @@ MetalContext::MetalContext(const std::string& shader_dir, const std::string& cac
         fs::path common_path = fs::path(shader_dir) / "common.metal";
         if (fs::exists(common_path)) {
             std::string combined = read_file_text(common_path);
-            std::vector<std::string> kernels = {"smoke_scale_add"};
+            std::vector<std::string> unsized_kernels = {"smoke_scale_add"};
+            std::vector<std::string> spec_kernels;
 
             fs::path grid_path = fs::path(shader_dir) / "grid_maps.metal";
             if (fs::exists(grid_path)) {
                 combined += "\n// === grid_maps.metal ===\n" + read_file_text(grid_path);
-                kernels.push_back("compute_affinity_grids");
+                spec_kernels.push_back("compute_affinity_grids");
             }
 
             fs::path kin_path = fs::path(shader_dir) / "kinematics.metal";
@@ -244,11 +400,11 @@ MetalContext::MetalContext(const std::string& shader_dir, const std::string& cac
             fs::path dock_path = fs::path(shader_dir) / "docking.metal";
             if (fs::exists(dock_path)) {
                 combined += "\n// === docking.metal ===\n" + read_file_text(dock_path);
-                kernels.push_back("score_poses");
-                kernels.push_back("dock_mc_chunk");
+                spec_kernels.push_back("score_poses");
+                spec_kernels.push_back("dock_mc_chunk");
             }
 
-            impl_->compile_and_cache(combined, kernels);
+            impl_->compile_default_shaders(combined, unsized_kernels, spec_kernels);
         }
     }
 }
@@ -325,22 +481,67 @@ void MetalContext::build_affinity_grids(
     const float* precalc_smooth,
     size_t precalc_smooth_floats,
     float* out_grids,
-    size_t out_grids_floats
+    size_t out_grids_floats,
+    const ChargeScoringParams& charge_params,
+    const float* rec_charges,
+    size_t num_rec_charges,
+    const float* atom_volumes,
+    size_t num_atom_volumes
 ) {
     @autoreleasepool {
-        id<MTLComputePipelineState> pso = impl_->get_pipeline("compute_affinity_grids");
+        const uint32_t charge_variant = charge_params.flags & 3u;
+        const bool has_solv_q = (charge_variant & 1u) != 0u;
+        const bool has_elec = (charge_variant & 2u) != 0u;
+
+        if ((has_solv_q || has_elec) && num_receptor_atoms > 0) {
+            if (rec_charges == nullptr || num_rec_charges != num_receptor_atoms) {
+                throw std::invalid_argument(
+                    "rec_charges must be provided with length matching num_receptor_atoms when charge scoring is active."
+                );
+            }
+        }
+        if (has_solv_q) {
+            if (atom_volumes == nullptr || num_atom_volumes < static_cast<size_t>(precalc_params.num_types)) {
+                throw std::invalid_argument(
+                    "atom_volumes must be provided with length >= num_types when charge-dependent solvation is active."
+                );
+            }
+        }
+
+        impl_->ensure_charge_variant(charge_variant);
+        id<MTLComputePipelineState> pso =
+            impl_->get_pipeline("compute_affinity_grids_c" + std::to_string(charge_variant));
+
+        GridParams gp = grid_params;
+        const int32_t extra_channels = (has_solv_q ? 1 : 0) + (has_elec ? 1 : 0);
+        gp.extra_grid_channels = extra_channels;
+        const size_t total_gpu_grid_floats =
+            static_cast<size_t>(gp.num_active_types + extra_channels) * static_cast<size_t>(gp.total_grid_points);
+
+        if (out_grids != nullptr && out_grids_floats > total_gpu_grid_floats) {
+            throw std::invalid_argument("out_grids_floats exceeds allocated GPU affinity grid buffer size.");
+        }
 
         id<MTLBuffer> buf_active = impl_->make_shared_buffer(active_xs_types, num_active_types * sizeof(int32_t));
         id<MTLBuffer> buf_rec = impl_->make_shared_buffer(receptor_atoms, num_receptor_atoms * sizeof(ReceptorAtom));
         id<MTLBuffer> buf_cell_off = impl_->make_shared_buffer(cell_offsets, num_cell_offsets * sizeof(int32_t));
         id<MTLBuffer> buf_cell_idx = impl_->make_shared_buffer(cell_atom_indices, num_cell_indices * sizeof(int32_t));
         id<MTLBuffer> buf_precalc = impl_->make_shared_buffer(precalc_smooth, precalc_smooth_floats * sizeof(float));
-        id<MTLBuffer> buf_grids = impl_->make_shared_buffer(nullptr, out_grids_floats * sizeof(float));
+        id<MTLBuffer> buf_grids = impl_->make_shared_buffer(nullptr, total_gpu_grid_floats * sizeof(float));
+
+        id<MTLBuffer> buf_rec_charges =
+            ((has_solv_q || has_elec) && rec_charges != nullptr && num_rec_charges > 0)
+                ? impl_->make_shared_buffer(rec_charges, num_rec_charges * sizeof(float))
+                : impl_->make_shared_buffer(nullptr, 16);
+        id<MTLBuffer> buf_atom_volumes =
+            (has_solv_q && atom_volumes != nullptr && num_atom_volumes > 0)
+                ? impl_->make_shared_buffer(atom_volumes, num_atom_volumes * sizeof(float))
+                : impl_->make_shared_buffer(nullptr, 16);
 
         id<MTLCommandBuffer> cmd = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         [enc setComputePipelineState:pso];
-        [enc setBytes:&grid_params length:sizeof(GridParams) atIndex:0];
+        [enc setBytes:&gp length:sizeof(GridParams) atIndex:0];
         [enc setBytes:&cell_params length:sizeof(CellListParams) atIndex:1];
         [enc setBytes:&precalc_params length:sizeof(PrecalcParams) atIndex:2];
         [enc setBuffer:buf_active offset:0 atIndex:3];
@@ -349,12 +550,15 @@ void MetalContext::build_affinity_grids(
         [enc setBuffer:buf_cell_idx offset:0 atIndex:6];
         [enc setBuffer:buf_precalc offset:0 atIndex:7];
         [enc setBuffer:buf_grids offset:0 atIndex:8];
+        [enc setBytes:&charge_params length:sizeof(ChargeScoringParams) atIndex:9];
+        [enc setBuffer:buf_rec_charges offset:0 atIndex:10];
+        [enc setBuffer:buf_atom_volumes offset:0 atIndex:11];
 
-        MTLSize grid_size = MTLSizeMake(grid_params.dim_x, grid_params.dim_y, grid_params.dim_z);
+        MTLSize grid_size = MTLSizeMake(gp.dim_x, gp.dim_y, gp.dim_z);
         MTLSize tg_size = MTLSizeMake(
-            std::min<NSUInteger>(8, grid_params.dim_x),
-            std::min<NSUInteger>(8, grid_params.dim_y),
-            std::min<NSUInteger>(4, grid_params.dim_z)
+            std::min<NSUInteger>(8, gp.dim_x),
+            std::min<NSUInteger>(8, gp.dim_y),
+            std::min<NSUInteger>(4, gp.dim_z)
         );
         [enc dispatchThreads:grid_size threadsPerThreadgroup:tg_size];
         [enc endEncoding];
@@ -364,14 +568,18 @@ void MetalContext::build_affinity_grids(
         check_cmd_status(cmd, "compute_affinity_grids");
 
         impl_->grid_buffer = buf_grids;
-        impl_->grid_float_count = out_grids_floats;
-        impl_->grid_params = grid_params;
+        impl_->grid_float_count = total_gpu_grid_floats;
+        impl_->grid_params = gp;
         impl_->rec_atoms_buffer = buf_rec;
+        impl_->rec_charges_buffer = buf_rec_charges;
+        impl_->atom_volumes_buffer = buf_atom_volumes;
         impl_->cell_offsets_buffer = buf_cell_off;
         impl_->cell_indices_buffer = buf_cell_idx;
         impl_->cell_params = cell_params;
         impl_->precalc_buffer = buf_precalc;
         impl_->precalc_params = precalc_params;
+        impl_->charge_params = charge_params;
+        impl_->active_charge_variant = charge_variant;
 
         if (out_grids != nullptr && out_grids_floats > 0) {
             std::memcpy(out_grids, [buf_grids contents], out_grids_floats * sizeof(float));
@@ -409,7 +617,9 @@ void MetalContext::score_poses(
     }
 
     @autoreleasepool {
-        id<MTLComputePipelineState> pso = impl_->get_pipeline("score_poses");
+        impl_->ensure_charge_variant(impl_->active_charge_variant);
+        id<MTLComputePipelineState> pso =
+            impl_->get_pipeline("score_poses_c" + std::to_string(impl_->active_charge_variant));
 
         ScorePosesParams sp{};
         sp.num_poses = static_cast<uint32_t>(num_poses);
@@ -462,6 +672,9 @@ void MetalContext::score_poses(
         [enc setBuffer:buf_v3 offset:0 atIndex:18];
         [enc setBuffer:buf_q4 offset:0 atIndex:19];
         [enc setBuffer:buf_pg offset:0 atIndex:20];
+        [enc setBytes:&impl_->charge_params length:sizeof(ChargeScoringParams) atIndex:21];
+        [enc setBuffer:impl_->rec_charges_buffer offset:0 atIndex:22];
+        [enc setBuffer:impl_->atom_volumes_buffer offset:0 atIndex:23];
 
         NSUInteger tg_width = std::min<NSUInteger>([pso maxTotalThreadsPerThreadgroup], 128);
         [enc dispatchThreads:MTLSizeMake(num_poses, 1, 1)
@@ -508,7 +721,9 @@ void MetalContext::run_docking_chunks(
     }
 
     @autoreleasepool {
-        id<MTLComputePipelineState> pso = impl_->get_pipeline("dock_mc_chunk");
+        impl_->ensure_charge_variant(impl_->active_charge_variant);
+        id<MTLComputePipelineState> pso =
+            impl_->get_pipeline("dock_mc_chunk_c" + std::to_string(impl_->active_charge_variant));
 
         const uint32_t max_dof = 6u + base_params.max_torsions;
         const uint32_t pose_stride = base_params.pose_stride;
@@ -576,6 +791,9 @@ void MetalContext::run_docking_chunks(
             [enc setBuffer:buf_v3 offset:0 atIndex:19];
             [enc setBuffer:buf_q4 offset:0 atIndex:20];
             [enc setBuffer:buf_bfgs offset:0 atIndex:21];
+            [enc setBytes:&impl_->charge_params length:sizeof(ChargeScoringParams) atIndex:22];
+            [enc setBuffer:impl_->rec_charges_buffer offset:0 atIndex:23];
+            [enc setBuffer:impl_->atom_volumes_buffer offset:0 atIndex:24];
 
             [enc dispatchThreads:grid_size threadsPerThreadgroup:tg_size];
             [enc endEncoding];
@@ -600,6 +818,10 @@ bool MetalContext::has_affinity_grids() const {
 
 size_t MetalContext::affinity_grid_floats() const {
     return impl_->grid_float_count;
+}
+
+uint32_t MetalContext::active_charge_variant() const {
+    return impl_->active_charge_variant;
 }
 
 }  // namespace vina_metal

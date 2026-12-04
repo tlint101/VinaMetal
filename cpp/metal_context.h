@@ -35,7 +35,7 @@ public:
 
     void smoke_scale_add(float* data, size_t count, float scale, float bias);
 
-    // Kernel 1: Compute 3D affinity grids on GPU and retain resident buffers for docking
+    // Kernel 1: Compute 3D affinity grids (+ optional d_grid/e_grid) on GPU and retain resident buffers
     void build_affinity_grids(
         const GridParams& grid_params,
         const CellListParams& cell_params,
@@ -51,7 +51,12 @@ public:
         const float* precalc_smooth,
         size_t precalc_smooth_floats,
         float* out_grids,
-        size_t out_grids_floats
+        size_t out_grids_floats,
+        const ChargeScoringParams& charge_params = ChargeScoringParams{},
+        const float* rec_charges = nullptr,
+        size_t num_rec_charges = 0,
+        const float* atom_volumes = nullptr,
+        size_t num_atom_volumes = 0
     );
 
     // Kernel 2a: Evaluate single-point (e_inter, e_intra), analytical gradients, and 3D world coords
@@ -98,6 +103,7 @@ public:
 
     bool has_affinity_grids() const;
     size_t affinity_grid_floats() const;
+    uint32_t active_charge_variant() const;
 
 private:
     struct Impl;

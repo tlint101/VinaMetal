@@ -5,7 +5,9 @@ using namespace metal;
 // Shared Host/Device POD Structures (16-byte aligned, matches cpp/gpu_types.h)
 // ============================================================================
 
-constant int MAX_ACTIVE_TYPES = 19;
+constant bool FC_HAS_SOLV_Q [[function_constant(0)]];
+constant bool FC_HAS_ELEC   [[function_constant(1)]];
+constant int TYPE_TILE = 19;  // 1-pass for Vina/Vinardo (<=19 types), tiled for SMINA (>19)
 
 struct ReceptorAtom {
     float x;
@@ -33,7 +35,7 @@ struct GridParams {
     float slope;
     float cutoff_sq;
     int total_grid_points;
-    int pad0;
+    int extra_grid_channels;
 };
 
 struct CellListParams {
@@ -55,6 +57,23 @@ struct PrecalcParams {
     float cutoff_sq;
 };
 
+struct ChargeScoringParams {
+    float solv_weight_q;
+    float solv_inv_4sigma2;
+    float solv_cutoff_sq;
+    uint elec_order;
+
+    float elec_weight;
+    float elec_cap;
+    float elec_cutoff_sq;
+    uint intra_has_charge;
+
+    uint flags;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
 struct LigandAtom {
     float rel_x;
     float rel_y;
@@ -64,7 +83,7 @@ struct LigandAtom {
     int grid_type_idx;
     int xs_type;
     uint flags;
-    uint pad0;
+    float charge;
 };
 
 struct TorsionNode {
@@ -300,6 +319,82 @@ inline void curl_energy_deriv(thread float& e, thread float3& deriv, float v) {
         float tmp = v / (v + e);
         e *= tmp;
         deriv *= (tmp * tmp);
+    }
+}
+
+// ============================================================================
+// Charge-Dependent SMINA Scoring Helpers (ad4_solvation |q| & electrostatic)
+// Guarded at call sites by FC_HAS_SOLV_Q / FC_HAS_ELEC function constants.
+// ============================================================================
+
+inline void solv_q_pair_eval_deriv(
+    float q_l,
+    float v_l,
+    float q_r,
+    float v_r,
+    float r2,
+    float3 diff,
+    constant ChargeScoringParams& csp,
+    thread float& e,
+    thread float3& g
+) {
+    if (r2 < csp.solv_cutoff_sq) {
+        float coeff = csp.solv_weight_q * fma(fabs(q_l), v_r, fabs(q_r) * v_l);
+        if (coeff != 0.0f) {
+            float ep = coeff * exp(-r2 * csp.solv_inv_4sigma2);
+            e += ep;
+            g += (-2.0f * csp.solv_inv_4sigma2 * ep) * diff;
+        }
+    }
+}
+
+inline float elec_radial_pow(float r2, uint order) {
+    if (order == 1u) {
+        return sqrt(r2);
+    }
+    if (order == 2u) {
+        return r2;
+    }
+    return pow(r2, 0.5f * float(order));
+}
+
+inline float elec_grid_potential(
+    float q_r,
+    float r2,
+    constant ChargeScoringParams& csp
+) {
+    if (q_r == 0.0f) {
+        return 0.0f;
+    }
+    float r_pow = elec_radial_pow(r2, csp.elec_order);
+    float radial = (r_pow <= 1e-6f || (csp.elec_cap > 0.0f && r_pow * csp.elec_cap <= 1.0f))
+                 ? csp.elec_cap
+                 : (1.0f / r_pow);
+    return csp.elec_weight * q_r * radial;
+}
+
+inline void elec_pair_eval_deriv(
+    float q_l,
+    float q_r,
+    float r2,
+    float3 diff,
+    constant ChargeScoringParams& csp,
+    thread float& e,
+    thread float3& g
+) {
+    if (r2 < csp.elec_cutoff_sq) {
+        float wqq = csp.elec_weight * q_l * q_r;
+        if (wqq == 0.0f) {
+            return;
+        }
+        float r_pow = elec_radial_pow(r2, csp.elec_order);
+        if (r_pow <= 1e-6f || (csp.elec_cap > 0.0f && r_pow * csp.elec_cap <= 1.0f)) {
+            e += wqq * csp.elec_cap;
+        } else {
+            float ep = wqq / r_pow;
+            e += ep;
+            g += (-float(csp.elec_order) * ep / r2) * diff;
+        }
     }
 }
 
