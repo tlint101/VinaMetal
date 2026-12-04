@@ -5,28 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
-import pytest
 from click.testing import CliRunner
 from rdkit import Chem
 
 from vina_metal import VinaMetal
 from vina_metal.cli import main as cli_main
-from vina_metal.prep import get_grid_centroid, prep_compounds, prep_receptor
+from vina_metal.prep import prep_compounds
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATASET_DIR = REPO_ROOT / "tutorial" / "dataset"
 RECEPTOR_PDB = DATASET_DIR / "6t41_NoLig.pdb"
 LIGAND_SDF = DATASET_DIR / "6t41_ligand.sdf"
 DRUGS_CSV = DATASET_DIR / "small-molecule-drugs.csv"
-
-
-@pytest.fixture(scope="module")
-def prepared_6t41_rec(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, tuple[float, float, float]]:
-    td = tmp_path_factory.mktemp("batch_rec_6t41")
-    rec_pdbqt = td / "6t41_NoLig.pdbqt"
-    prep_receptor(RECEPTOR_PDB, rec_pdbqt)
-    center = get_grid_centroid(LIGAND_SDF)
-    return rec_pdbqt, center
 
 
 def _stratified_drug_sample() -> pd.DataFrame:
@@ -41,10 +31,10 @@ def _stratified_drug_sample() -> pd.DataFrame:
 
 
 def test_stratified_batch_screening_single_sdf_zero_pdbqt_clutter(
-    prepared_6t41_rec: tuple[Path, tuple[float, float, float]],
+    prepared_6t41: tuple[Path, str, tuple[float, float, float]],
     tmp_path: Path,
 ) -> None:
-    rec_pdbqt, center = prepared_6t41_rec
+    rec_pdbqt, _, center = prepared_6t41
     sample_df = _stratified_drug_sample()
 
     prepped = prep_compounds(

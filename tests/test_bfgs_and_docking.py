@@ -10,27 +10,13 @@ import pytest
 from vina_metal import VinaMetal
 from vina_metal.prep import (
     calculate_rmsd,
-    get_grid_centroid,
     pdbqt_poses_to_rdkit,
-    prep_receptor,
-    prep_sdf_ligand,
     stream_dock_results_sdf,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATASET_DIR = REPO_ROOT / "tutorial" / "dataset"
-RECEPTOR_PDB = DATASET_DIR / "6t41_NoLig.pdb"
 LIGAND_SDF = DATASET_DIR / "6t41_ligand.sdf"
-
-
-@pytest.fixture(scope="module")
-def prepared_6t41(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str, tuple[float, float, float]]:
-    td = tmp_path_factory.mktemp("docking_6t41")
-    rec_pdbqt = td / "6t41_NoLig.pdbqt"
-    prep_receptor(RECEPTOR_PDB, rec_pdbqt)
-    lig_prep = prep_sdf_ligand(LIGAND_SDF)
-    center = get_grid_centroid(LIGAND_SDF)
-    return rec_pdbqt, lig_prep.pdbqt, center
 
 
 @pytest.mark.oracle

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -11,23 +12,10 @@ from vina_metal import VinaMetal
 from vina_metal.atom_types import XS_TYPE_SIZE, triangular_pair_index
 from vina_metal.dock import initial_pose_vector
 from vina_metal.pdbqt import parse_ligand_pdbqt, parse_receptor_pdbqt
-from vina_metal.prep import get_grid_centroid, prep_receptor, prep_sdf_ligand
 from vina_metal.scoring import build_precalc_table, eval_precalc_fast_cpu
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATASET_DIR = REPO_ROOT / "tutorial" / "dataset"
-RECEPTOR_PDB = DATASET_DIR / "6t41_NoLig.pdb"
-LIGAND_SDF = DATASET_DIR / "6t41_ligand.sdf"
-
-
-@pytest.fixture(scope="module")
-def prepared_6t41(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str, tuple[float, float, float]]:
-    td = tmp_path_factory.mktemp("grid_parity_6t41")
-    rec_pdbqt = td / "6t41_NoLig.pdbqt"
-    prep_receptor(RECEPTOR_PDB, rec_pdbqt)
-    lig_prep = prep_sdf_ligand(LIGAND_SDF)
-    center = get_grid_centroid(LIGAND_SDF)
-    return rec_pdbqt, lig_prep.pdbqt, center
 
 
 def test_metal_affinity_grid_matches_cpu_reference(
@@ -76,34 +64,10 @@ def test_metal_affinity_grid_matches_cpu_reference(
     assert max_abs_err < 1e-3, f"GPU vs CPU affinity grid max abs error too high: {max_abs_err}"
 
 
-def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    aw, ax, ay, az = a
-    bw, bx, by, bz = b
-    return np.array(
-        [
-            aw * bw - ax * bx - ay * by - az * bz,
-            aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-        ],
-        dtype=np.float64,
-    )
-
-
-def _quat_increment(q: np.ndarray, rot_vec: np.ndarray) -> np.ndarray:
-    angle = float(np.linalg.norm(rot_vec))
-    if angle < 1e-12:
-        return q.copy()
-    axis = rot_vec / angle
-    half = 0.5 * angle
-    dq = np.array([np.cos(half), *(axis * np.sin(half))], dtype=np.float64)
-    qn = _quat_mul(dq, q)
-    return qn / np.linalg.norm(qn)
-
-
 @pytest.mark.parametrize("use_non_cache", [False, True])
 def test_metal_analytical_gradients_vs_finite_difference(
     prepared_6t41: tuple[Path, str, tuple[float, float, float]],
+    quat_increment: Callable[[np.ndarray, np.ndarray], np.ndarray],
     tmp_path: Path,
     use_non_cache: bool,
 ) -> None:
@@ -119,7 +83,7 @@ def test_metal_analytical_gradients_vs_finite_difference(
     # Start slightly perturbed from crystal pose so all DOFs have non-trivial gradients
     base_pose = initial_pose_vector(lig, pose_stride).astype(np.float64)
     base_pose[0:3] += np.array([0.35, -0.22, 0.18])
-    base_pose[3:7] = _quat_increment(base_pose[3:7], np.array([0.15, -0.1, 0.2]))
+    base_pose[3:7] = quat_increment(base_pose[3:7], np.array([0.15, -0.1, 0.2]))
     for t in range(lig.num_torsions):
         base_pose[7 + t] = 0.4 * (t + 1)
 
@@ -134,7 +98,7 @@ def test_metal_analytical_gradients_vs_finite_difference(
             elif d < 6:
                 rot = np.zeros(3, dtype=np.float64)
                 rot[d - 3] = sign * h
-                p[3:7] = _quat_increment(p[3:7], rot)
+                p[3:7] = quat_increment(p[3:7], rot)
             else:
                 p[7 + (d - 6)] += sign * h
             all_poses.append(p)
