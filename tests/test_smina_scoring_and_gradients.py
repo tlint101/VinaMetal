@@ -29,7 +29,7 @@ from vina_metal.atom_types import (
     triangular_pair_index,
 )
 from vina_metal.cli import main as cli_main
-from vina_metal.dock import _compute_grid_geometry, initial_pose_vector
+from vina_metal.dock import BatchDockResult, _compute_grid_geometry, initial_pose_vector
 from vina_metal.pdbqt import parse_ligand_pdbqt, parse_receptor_pdbqt
 from vina_metal.prep import (
     PreparedLigand,
@@ -844,7 +844,7 @@ def test_cli_yaml_scoring_validation(
 
 
 # ============================================================================
-# 6. get_autobox, --autobox_add, dock(sf_name=...) Hot-Switching & Warnings
+# 6. get_autobox, --autobox_add, set_scoring_function() Hot-Switching & Warnings
 # ============================================================================
 
 
@@ -1034,7 +1034,7 @@ def test_hot_switching_single_ligand_api(
         dict[str, tuple[np.ndarray, np.ndarray]], dict[str, tuple[float, np.ndarray]]
     ],
 ) -> None:
-    """Verify single-ligand set_scoring_function() and dock(sf_name=...) hot-switching parity."""
+    """Verify single-ligand set_scoring_function() hot-switching parity across score() and dock()."""
     rec_pdbqt, _, lig_str, center, cache_dir = prepared_6t41_files
     fresh_scores, fresh_dock = _smina_fresh_baselines
 
@@ -1050,7 +1050,7 @@ def test_hot_switching_single_ligand_api(
         np.testing.assert_allclose(vm.score(use_non_cache=False), fresh_scores[sf][1], atol=1e-6)
 
         vm.set_ligand_from_string(lig_str, name="6t41")
-        poses_h = vm.dock(exhaustiveness=2, n_poses=3, num_chains=32, mc_steps=6, sf_name=sf)
+        poses_h = vm.dock(exhaustiveness=2, n_poses=3, num_chains=32, mc_steps=6)
         np.testing.assert_allclose(poses_h[0].affinity, fresh_dock[sf][0], atol=1e-6)
         np.testing.assert_allclose(poses_h[0].coords, fresh_dock[sf][1], atol=1e-5)
 
@@ -1068,11 +1068,12 @@ def test_hot_switching_batch_and_crystal_check_api(
         dict[str, tuple[np.ndarray, np.ndarray]], dict[str, tuple[float, np.ndarray]]
     ],
 ) -> None:
-    """Verify batch dock(sf_name=...) + crystal_lig check and dock_batch(sf_name=...) hot-switching."""
+    """Verify set_scoring_function() hot-switching before batch dock() + crystal_lig check and dock_batch()."""
     rec_pdbqt, lig_pdbqt, _, center, cache_dir = prepared_6t41_files
     fresh_scores, _ = _smina_fresh_baselines
 
     vm_batch = VinaMetal(sf_name="vina", seed=77, cache_dir=cache_dir)
+    vm_batch.set_scoring_function("ad4_scoring")
     buf_ad4 = io.StringIO()
     with contextlib.redirect_stdout(buf_ad4):
         res_ad4 = vm_batch.dock(
@@ -1080,7 +1081,6 @@ def test_hot_switching_batch_and_crystal_check_api(
             to_dock=[lig_pdbqt],
             centroid=center,
             crystal_lig=lig_pdbqt,
-            sf_name="ad4_scoring",
             exhaustiveness=2,
             pose_number=2,
             num_chains=32,
@@ -1090,13 +1090,13 @@ def test_hot_switching_batch_and_crystal_check_api(
     assert f"{fresh_scores['ad4_scoring'][0][0]:.3f}" in buf_ad4.getvalue()
     assert res_ad4[0].best_affinity is not None
 
-    # Second batch call omitting centroid & switching sf_name -> auto-rebuilds from _last_map_*
+    # Second batch call omitting centroid after switching SF -> auto-rebuilds from _last_map_*
+    vm_batch.set_scoring_function("dkoes_scoring")
     buf_dk = io.StringIO()
     with contextlib.redirect_stdout(buf_dk):
         res_dk = vm_batch.dock(
             to_dock=[lig_pdbqt],
             crystal_lig=lig_pdbqt,
-            sf_name="dkoes_scoring",
             exhaustiveness=2,
             pose_number=2,
             num_chains=32,
@@ -1118,9 +1118,10 @@ def test_hot_switching_batch_and_crystal_check_api(
     )
     np.testing.assert_allclose(res_dk[0].best_affinity, res_dk_fresh[0].best_affinity, atol=1e-6)
 
-    # Direct dock_batch(sf_name=...) hot-switch
+    # Direct dock_batch() after set_scoring_function() hot-switch
+    vm_batch.set_scoring_function("dkoes_fast")
     res_fast = vm_batch.dock_batch(
-        [lig_pdbqt], exhaustiveness=2, n_poses=2, chains_per_ligand=32, mc_steps=6, sf_name="dkoes_fast"
+        [lig_pdbqt], exhaustiveness=2, n_poses=2, chains_per_ligand=32, mc_steps=6
     )
     vm_fast_fresh = VinaMetal(sf_name="dkoes_fast", seed=77, cache_dir=cache_dir)
     vm_fast_fresh.set_receptor(rec_pdbqt)
@@ -1283,3 +1284,114 @@ def test_set_receptor_invalidates_stale_affinity_maps(
     vm_fresh.set_ligand_from_string(lig_str, name="probe")
     np.testing.assert_allclose(score_b_grid, vm_fresh.score(use_non_cache=False), atol=1e-6)
     np.testing.assert_allclose(score_b_exact, vm_fresh.score(use_non_cache=True), atol=1e-6)
+
+
+def test_rescore_poses_single_batch_aliases_restore_and_sdf_tags(
+    prepared_6t41_files: tuple[Path, Path, str, tuple[float, float, float], Path],
+    stratified_smina_drugs: list[PreparedLigand],
+    tmp_path: Path,
+) -> None:
+    """Verify rescore_poses() in single & batch modes, alias dedup, sf_name restore, and SDF tags."""
+    rec_pdbqt, _, lig_str, center, cache_dir = prepared_6t41_files
+    all_sfs = ("vina", "vinardo", "ad4_scoring", "dkoes_scoring", "dkoes_fast")
+    box = [20.0, 20.0, 20.0]
+
+    # 1. Error when called with no docked poses
+    vm_empty = VinaMetal(sf_name="vina", seed=42, cache_dir=cache_dir)
+    with pytest.raises(ValueError, match="No docking poses available to rescore"):
+        vm_empty.rescore_poses()
+
+    # Fresh reference engines per SF (built once for both single-ligand and batch assertions)
+    fresh_engines: dict[str, VinaMetal] = {}
+    for sf in all_sfs:
+        vf = VinaMetal(sf_name=sf, seed=42, cache_dir=cache_dir)
+        vf.set_receptor(rec_pdbqt)
+        vf.compute_vina_maps(center=center, box_size=box)
+        fresh_engines[sf] = vf
+
+    # 2. Single-ligand rescore_poses(), alias dedup, sf_name restore, and single-ligand SDF export
+    vm = VinaMetal(sf_name="dkoes_scoring", seed=42, cache_dir=cache_dir)
+    vm.set_receptor(rec_pdbqt)
+    vm.compute_vina_maps(center=center, box_size=box)
+    vm.set_ligand_from_string(lig_str, name="6t41")
+    single_poses = vm.dock(exhaustiveness=2, n_poses=3, num_chains=32, mc_steps=6)
+    assert len(single_poses) >= 1
+
+    # Alias deduplication (["default", "vina", "dkoes_fast"] -> {"vina", "dkoes_fast"}) + sf_name restore
+    vm.rescore_poses(sf_names=["default", "vina", "dkoes_fast"])
+    assert vm.sf_name == "dkoes_scoring"
+    for p in single_poses:
+        assert list(p.scores.keys()) == ["vina", "dkoes_fast"]
+
+    # Invalid SF and empty sequence raise ValueError without altering vm.sf_name
+    with pytest.raises(ValueError, match="Unsupported scoring function"):
+        vm.rescore_poses(sf_names=["vina", "not_a_real_sf"])
+    assert vm.sf_name == "dkoes_scoring"
+    with pytest.raises(ValueError, match="at least one scoring function"):
+        vm.rescore_poses(sf_names=[])
+    assert vm.sf_name == "dkoes_scoring"
+
+    # Full 5-SF consensus rescore in single-ligand mode matches fresh VinaMetal.score() < 1e-5
+    returned_single = vm.rescore_poses()
+    assert returned_single is single_poses and vm.sf_name == "dkoes_scoring"
+    assert vm._ligand is not None
+    for p in single_poses:
+        assert set(p.scores.keys()) == set(all_sfs)
+        for sf in all_sfs:
+            vf = fresh_engines[sf]
+            vf._ligand = vm._ligand
+            vf._current_pose = p.pose_vec.copy()
+            ref_aff = float(vf.score(use_non_cache=True)[0])
+            assert abs(p.scores[sf] - ref_aff) < 1e-5, (
+                f"[single {sf}] rescore={p.scores[sf]:.6f} vs fresh={ref_aff:.6f}"
+            )
+
+    single_sdf = tmp_path / "single_rescored.sdf"
+    assert vm.save_dock_results(sdf_savepath=single_sdf) == len(single_poses)
+    single_mols = [m for m in Chem.SDMolSupplier(str(single_sdf), removeHs=False) if m is not None]
+    assert len(single_mols) == len(single_poses)
+    for mol, p in zip(single_mols, single_poses, strict=True):
+        assert mol.HasProp("VINA RESULT")
+        for sf in all_sfs:
+            assert mol.GetProp(f"score_{sf}") == f"{p.scores[sf]:.3f}"
+
+    # 3. Batch rescore_poses() (chunked with batch_size=2 + empty-pose entry safety) & SDF tags
+    vm_batch = VinaMetal(sf_name="vina", seed=42, cache_dir=cache_dir)
+    vm_batch.set_receptor(rec_pdbqt)
+    vm_batch.compute_vina_maps(center=center, box_size=box)
+    batch_ligs = stratified_smina_drugs[:3]
+    batch_res = vm_batch.dock_batch(
+        batch_ligs, exhaustiveness=2, n_poses=2, chains_per_ligand=24, mc_steps=6
+    )
+    empty_entry = BatchDockResult(
+        name="empty_lig", ligand=batch_res[0].ligand, poses=[], pdbqt="", smiles=None
+    )
+    mixed_res = [*batch_res, empty_entry]
+
+    returned_batch = vm_batch.rescore_poses(mixed_res, batch_size=2)
+    assert returned_batch is mixed_res and vm_batch.sf_name == "vina"
+    assert empty_entry.poses == []
+
+    for res in batch_res:
+        assert len(res.poses) >= 1
+        for p in res.poses:
+            assert set(p.scores.keys()) == set(all_sfs)
+            for sf in all_sfs:
+                vf = fresh_engines[sf]
+                vf._ligand = res.ligand
+                vf._current_pose = p.pose_vec.copy()
+                ref_aff = float(vf.score(use_non_cache=True)[0])
+                assert abs(p.scores[sf] - ref_aff) < 1e-5, (
+                    f"[batch {res.name} {sf}] rescore={p.scores[sf]:.6f} vs fresh={ref_aff:.6f}"
+                )
+
+    batch_sdf = tmp_path / "batch_rescored.sdf"
+    n_expected = sum(len(r.poses) for r in batch_res)
+    assert vm_batch.save_dock_results(mixed_res, sdf_savepath=batch_sdf) == n_expected
+    batch_mols = [m for m in Chem.SDMolSupplier(str(batch_sdf), removeHs=False) if m is not None]
+    assert len(batch_mols) == n_expected
+    flat_poses = [p for r in batch_res for p in r.poses]
+    for mol, p in zip(batch_mols, flat_poses, strict=True):
+        assert mol.HasProp("VINA RESULT")
+        for sf in all_sfs:
+            assert mol.GetProp(f"score_{sf}") == f"{p.scores[sf]:.3f}"
