@@ -126,3 +126,24 @@ uv run vina-metal --config config.yaml --exhaustiveness 32 --out XXX.sdf
 ```
 
 Every pose written to the combined `.sdf` includes the molecule title formatted as `{name}_{pose_rank}` alongside `SMILES`, `VINA RESULT` (kcal/mol), `POSE_RANK`, `RMSD_LB`, and `RMSD_UB`.
+
+---
+
+## Scoring Functions & Autoboxing
+
+`VinaMetal` supports 6 built-in empirical scoring presets via `sf_name` (Python API) or `--scoring` (CLI / YAML):
+
+| Preset | Uses Charges | Description |
+| :--- | :---: | :--- |
+| `vina` *(default)* | No | AutoDock Vina empirical scoring (`default` is an exact alias for `vina`). |
+| `vinardo` | No | AutoDock Vina 1.2.7-compatible Vinardo ([Quiroga & Villarreal, *PLoS ONE* 2016](https://doi.org/10.1371/journal.pone.0155183)). |
+| `ad4_scoring` | Yes | Clean-room SMINA AutoDock 4 terms: 6–12 vdW, 10–12 H-bond, AD4 desolvation, and electrostatics ([Huey et al., *JCC* 2007](https://doi.org/10.1002/jcc.20634); [Koes et al., *JCIM* 2013](https://doi.org/10.1021/ci300604z)). |
+| `dkoes_scoring` | Yes | Clean-room SMINA `dkoes_scoring`: 4–8 vdW, H-bond, and AD4 desolvation ([Koes et al., *JCIM* 2013](https://doi.org/10.1021/ci300604z)). |
+| `dkoes_fast` | No | Clean-room charge-free SMINA preset: 4–8 vdW and H-bond ([Koes et al., *JCIM* 2013](https://doi.org/10.1021/ci300604z)). |
+
+### Hot-Switching & SMINA-Style Autoboxing
+
+Switch scoring functions on an existing `VinaMetal` instance with `set_scoring_function()`. Passing `autobox_ligand` / `--autobox_ligand` (`.sdf` or `.pdbqt`) computes the ligand bounding box plus `autobox_add` padding on each side (`4.0 Å` default), automatically overwriting the `grid_size` or `--size_x/y/z`:
+
+### Partial-Charge Notes
+- **RDKit + Meeko vs. OpenBabel charges:** For charge-dependent presets (`ad4_scoring`, `dkoes_scoring`), preparing raw `.pdb`/`.sdf` files uses RDKit + Meeko (Gasteiger charges) rather than OpenBabel, which can cause minor score differences versus upstream `smina` on raw inputs. Pass identical pre-prepared `.pdbqt` files when benchmarking scoring-engine parity directly.
