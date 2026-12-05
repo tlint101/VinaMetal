@@ -7,7 +7,7 @@ Matches AutoDock Vina's ``output_container``, ``rmsd_upper_bound``, and
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -25,6 +25,7 @@ class DockedPose:
     affinity: float
     rmsd_lb: float = 0.0
     rmsd_ub: float = 0.0
+    scores: dict[str, float] = field(default_factory=dict)
 
 
 def rmsd_upper_bound(coords_a: np.ndarray, coords_b: np.ndarray) -> float:

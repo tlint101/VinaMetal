@@ -19,7 +19,7 @@ import re
 import subprocess
 import sys
 import warnings
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -580,6 +580,7 @@ def pdbqt_poses_to_rdkit(
     compound_name: str,
     smiles: str | None = None,
     metadata: dict[str, Any] | None = None,
+    pose_metadata: Sequence[dict[str, Any]] | None = None,
 ) -> list[DockedSDFRecord]:
     """
     Convert an in-memory multi-model docked PDBQT string to RDKit molecules via Meeko.
@@ -595,6 +596,9 @@ def pdbqt_poses_to_rdkit(
         Original compound SMILES string; derived via RDKit if omitted.
     :param metadata: dict[str, Any], optional
         Optional extra properties attached to every exported ``DockedSDFRecord``.
+    :param pose_metadata: Sequence[dict[str, Any]], optional
+        Optional per-pose extra properties indexed by ``rank - 1``, merged on top of
+        ``metadata`` for each exported pose record.
     :return: list[DockedSDFRecord]
         Converted 3D RDKit pose records ready for SDF streaming.
     """
@@ -619,6 +623,11 @@ def pdbqt_poses_to_rdkit(
         mol = rdmols[0]
         if resolved_smiles is None:
             resolved_smiles = _mol_to_clean_smiles(mol)
+        rec_meta: dict[str, Any] | None = metadata
+        if pose_metadata is not None and (rank - 1) < len(pose_metadata):
+            extra = pose_metadata[rank - 1]
+            if extra:
+                rec_meta = {**(metadata or {}), **extra}
         records.append(
             DockedSDFRecord(
                 mol=mol,
@@ -628,7 +637,7 @@ def pdbqt_poses_to_rdkit(
                 smiles=resolved_smiles,
                 rmsd_lb=rmsd_lb,
                 rmsd_ub=rmsd_ub,
-                metadata=metadata,
+                metadata=rec_meta,
             )
         )
     return records
