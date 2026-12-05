@@ -52,6 +52,37 @@ OPTIMIZER_MAP: dict[str, int] = {
     "l-bfgs": 2,
 }
 
+_CONSENSUS_SCORING_FUNCTIONS: tuple[str, ...] = (
+    "vina",
+    "vinardo",
+    "ad4_scoring",
+    "dkoes_scoring",
+    "dkoes_fast",
+)
+
+
+def _pose_score_metadata(poses: Sequence[DockedPose]) -> list[dict[str, str]] | None:
+    """Build per-pose ``score_<sf>`` SDF metadata dicts when any pose has consensus scores."""
+    if not any(p.scores for p in poses):
+        return None
+    return [{f"score_{sf}": f"{val:.3f}" for sf, val in p.scores.items()} for p in poses]
+
+
+def _resolve_rescore_sfs(sf_names: Sequence[str] | str) -> tuple[str, ...]:
+    """Canonicalize and deduplicate scoring function names for ``rescore_poses()``."""
+    if isinstance(sf_names, str):
+        if sf_names.strip().lower() == "all":
+            return _CONSENSUS_SCORING_FUNCTIONS
+        return (resolve_sf_name(sf_names),)
+    resolved: list[str] = []
+    for name in sf_names:
+        canon = resolve_sf_name(name)
+        if canon not in resolved:
+            resolved.append(canon)
+    if not resolved:
+        raise ValueError("sf_names must contain at least one scoring function.")
+    return tuple(resolved)
+
 
 @dataclass
 class BatchDockResult:
@@ -621,6 +652,107 @@ class VinaMetal:
         print(f"Co-crystal score before minimization: {e_before[0]:.3f} (kcal/mol)")
         print(f"Co-crystal score after minimization : {e_after[0]:.3f} (kcal/mol)")
 
+    @overload
+    def rescore_poses(
+        self,
+        dock_result: list[BatchDockResult],
+        sf_names: Sequence[str] | str = ...,
+        batch_size: int = ...,
+    ) -> list[BatchDockResult]: ...
+
+    @overload
+    def rescore_poses(
+        self,
+        dock_result: None = ...,
+        sf_names: Sequence[str] | str = ...,
+        batch_size: int = ...,
+    ) -> list[BatchDockResult] | list[DockedPose]: ...
+
+    def rescore_poses(
+        self,
+        dock_result: list[BatchDockResult] | None = None,
+        sf_names: Sequence[str] | str = "all",
+        batch_size: int = 256,
+    ) -> list[BatchDockResult] | list[DockedPose]:
+        """
+        Rescore docked poses on Metal GPU across one or more scoring functions without re-docking.
+
+        Evaluates exact pairwise (``use_non_cache=True``) affinities for every pose and stores
+        each result in ``pose.scores[sf]`` in place. Restores ``self.sf_name`` upon return.
+
+        :param dock_result: list[BatchDockResult], optional
+            Batch docking results to rescore. Uses ``self.docking_poses`` (or single-ligand
+            ``self._poses``) if None.
+        :param sf_names: Sequence[str] or str
+            Scoring function name(s) to evaluate, or ``"all"`` (default) for all 5 distinct
+            presets (``vina``, ``vinardo``, ``ad4_scoring``, ``dkoes_scoring``, ``dkoes_fast``).
+        :param batch_size: int
+            Maximum number of ligands grouped per GPU rescoring chunk (default: 256).
+        :return: list[BatchDockResult] or list[DockedPose]
+            The rescored batch results (batch mode) or pose list (single-ligand mode) with
+            populated ``pose.scores`` dictionaries.
+        """
+        target_sfs = _resolve_rescore_sfs(sf_names)
+
+        results = dock_result if dock_result is not None else self.docking_poses
+        work_items: list[tuple[LigandModel, list[DockedPose]]]
+        if results is not None:
+            if not results:
+                raise ValueError("No docking poses available to rescore. Run dock() or dock_batch() first.")
+            work_items = [(res.ligand, res.poses) for res in results if res.poses]
+        elif self._ligand is not None and self._poses:
+            work_items = [(self._ligand, self._poses)]
+        else:
+            raise ValueError("No docking poses available to rescore. Run dock() or dock_batch() first.")
+
+        if self._receptor is None:
+            raise RuntimeError("Receptor must be set via set_receptor() before calling rescore_poses().")
+        if self._last_map_center is None or self._last_map_box_size is None:
+            raise RuntimeError(
+                "Affinity maps must be built via compute_vina_maps() before calling rescore_poses()."
+            )
+
+        if not work_items:
+            return results if results is not None else self._poses
+
+        chunk_lim = max(1, int(batch_size))
+        sorted_items = sorted(work_items, key=lambda item: (item[0].num_atoms, item[0].num_torsions))
+        prepared_chunks: list[
+            tuple[list[LigandModel], np.ndarray, np.ndarray, list[tuple[LigandModel, DockedPose]]]
+        ] = []
+        for i in range(0, len(sorted_items), chunk_lim):
+            chunk = sorted_items[i : i + chunk_lim]
+            chunk_ligs = [lig for lig, _ in chunk]
+            pose_stride = 7 + max(lig.num_torsions for lig in chunk_ligs)
+            total_poses = sum(len(plist) for _, plist in chunk)
+            poses_arr = np.zeros((total_poses, pose_stride), dtype=np.float32)
+            lids_arr = np.empty(total_poses, dtype=np.int32)
+            pose_refs: list[tuple[LigandModel, DockedPose]] = []
+            row = 0
+            for li, (lig, plist) in enumerate(chunk):
+                for p in plist:
+                    lids_arr[row] = li
+                    poses_arr[row, : len(p.pose_vec)] = p.pose_vec
+                    pose_refs.append((lig, p))
+                    row += 1
+            prepared_chunks.append((chunk_ligs, lids_arr, poses_arr, pose_refs))
+
+        original_sf = self.sf_name
+        try:
+            for sf in target_sfs:
+                self.set_scoring_function(sf)
+                self._ensure_maps_fresh()
+                for chunk_ligs, lids_arr, poses_arr, pose_refs in prepared_chunks:
+                    energies, _, _ = self.score_pose_batch_gpu(
+                        chunk_ligs, lids_arr, poses_arr, v_curl=1e30, use_non_cache=True
+                    )
+                    for row, (lig, pose) in enumerate(pose_refs):
+                        pose.scores[sf] = self._table.eval_affinity(float(energies[row, 0]), lig)
+        finally:
+            self.set_scoring_function(original_sf)
+
+        return results if results is not None else self._poses
+
     def save_dock_results(
         self,
         dock_result: list[BatchDockResult] | None = None,
@@ -628,6 +760,9 @@ class VinaMetal:
     ) -> int:
         """
         Stream docked poses into a single combined ``.sdf`` file with zero ``.pdbqt`` clutter.
+
+        When poses have been rescored via ``rescore_poses()``, each exported SDF record also
+        includes ``score_<sf>`` properties formatted to 3 decimal places.
 
         :param dock_result: list[BatchDockResult], optional
             Batch docking results to export. Uses ``self.docking_poses`` (or single-ligand
@@ -647,12 +782,18 @@ class VinaMetal:
                             res.name,
                             smiles=res.smiles,
                             metadata=res.metadata,
+                            pose_metadata=_pose_score_metadata(res.poses),
                         )
 
             return stream_dock_results_sdf(_iter_records(), sdf_savepath)
 
         if self._ligand is not None and self._poses:
-            recs = pdbqt_poses_to_rdkit(self.poses(n_poses=len(self._poses)), self._ligand.name)
+            selected = self._filtered_poses(n_poses=len(self._poses), energy_range=3.0)
+            recs = pdbqt_poses_to_rdkit(
+                self.poses(n_poses=len(self._poses)),
+                self._ligand.name,
+                pose_metadata=_pose_score_metadata(selected),
+            )
             return stream_dock_results_sdf(recs, sdf_savepath)
 
         raise ValueError("No docking poses available to save. Run dock() or dock_batch() first.")
@@ -1112,7 +1253,6 @@ class VinaMetal:
         autobox_ligand: str | Path | None = ...,
         autobox_add: float | None = ...,
         grid_size: float | Sequence[float] | None = ...,
-        sf_name: str | None = ...,
         pose_number: int | None = ...,
         exhaustiveness: int = ...,
         n_poses: int = ...,
@@ -1137,7 +1277,6 @@ class VinaMetal:
         autobox_ligand: str | Path | None = ...,
         autobox_add: float | None = ...,
         grid_size: float | Sequence[float] | None = ...,
-        sf_name: str | None = ...,
         pose_number: int | None = ...,
         exhaustiveness: int = ...,
         n_poses: int = ...,
@@ -1162,7 +1301,6 @@ class VinaMetal:
         num_chains: int | None = ...,
         mc_steps: int | None = ...,
         *,
-        sf_name: str | None = ...,
         autobox_ligand: str | Path | None = ...,
         autobox_add: float | None = ...,
         grid_size: float | Sequence[float] | None = ...,
@@ -1186,7 +1324,6 @@ class VinaMetal:
         autobox_ligand: str | Path | None = None,
         autobox_add: float | None = None,
         grid_size: float | Sequence[float] | None = None,
-        sf_name: str | None = None,
         pose_number: int | None = None,
         batch_size: int = 128,
         sdf_savepath: str | Path | None = None,
@@ -1195,8 +1332,6 @@ class VinaMetal:
         """
         Dock a single pre-loaded ligand (``vina.Vina`` style) or a compound batch (MolMiner style).
 
-        Passing ``sf_name`` switches the scoring function via ``set_scoring_function()`` and
-        automatically rebuilds GPU affinity maps before any crystal check or docking run.
         Passing ``autobox_ligand`` automatically overwrites the default 20.0 A Vina box
         using ``get_autobox(autobox_ligand, autobox_add=4.0)`` (unless a custom
         ``autobox_add`` or explicit ``grid_size`` is provided). Without ``autobox_ligand``,
@@ -1238,8 +1373,6 @@ class VinaMetal:
             Cubic side length or ``(sx, sy, sz)`` search box dimensions in Angstroms
             (overrides autoboxed dimensions when explicitly provided; defaults to 20.0 A
             without ``autobox_ligand``).
-        :param sf_name: str, optional
-            Scoring function preset to activate before building maps and docking.
         :param pose_number: int, optional
             Alias for ``n_poses`` in batch/MolMiner mode.
         :param batch_size: int
@@ -1253,9 +1386,6 @@ class VinaMetal:
         """
         if autobox_add is not None and autobox_ligand is None:
             raise ValueError("autobox_add requires autobox_ligand.")
-
-        if sf_name is not None:
-            self.set_scoring_function(sf_name)
 
         if to_dock is not None or receptor is not None:
             rec_input = receptor if receptor is not None else self._prepared_receptor
@@ -1467,7 +1597,6 @@ class VinaMetal:
         batch_size: int = 128,
         sdf_out: str | Path | None = None,
         show_progress: bool = False,
-        sf_name: str | None = None,
         _single_mode: bool = False,
     ) -> list[BatchDockResult]:
         """
@@ -1499,13 +1628,9 @@ class VinaMetal:
             Optional output path to stream all docked poses into one combined ``.sdf`` file.
         :param show_progress: bool
             Whether to display a progress bar over docked ligands (default: False).
-        :param sf_name: str, optional
-            Scoring function preset to activate before docking (auto-rebuilds maps if changed).
         :return: list[BatchDockResult]
             Per-ligand docking results in the same order as ``ligands``.
         """
-        if sf_name is not None:
-            self.set_scoring_function(sf_name)
         self._ensure_maps_fresh()
         if self._grid_origin is None or self._grid_max is None or not self._ctx.has_affinity_grids():
             raise RuntimeError("Affinity maps must be computed via compute_vina_maps() before dock_batch().")
